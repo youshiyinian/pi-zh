@@ -3,13 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { locatePiPackage } from "../src/locate.mjs";
+import { locatePiPackage, resolveFromCommandPath } from "../src/locate.mjs";
 
 function createFakePiPackage(packageDir, version = "1.9.0") {
 	fs.mkdirSync(path.join(packageDir, "dist", "bundle", "chunks"), { recursive: true });
 	fs.writeFileSync(
 		path.join(packageDir, "package.json"),
-		JSON.stringify({ name: "@earendil-works/pi-coding-agent", version }),
+		JSON.stringify({ name: "@earendil-works/pi-coding-agent", version, type: "module" }),
 		"utf8",
 	);
 	fs.writeFileSync(path.join(packageDir, "dist", "bundle", "cli.js"), "// cli\n", "utf8");
@@ -37,12 +37,89 @@ test("locatePiPackage resolves managed releases-v1 layout via PI_CODING_AGENT_DI
 		fs.writeFileSync(path.join(installRoot, "current-version"), "1.9.0\n", "utf8");
 
 		const found = locatePiPackage({
-			env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+			env: { PI_CODING_AGENT_DIR: agentDir },
 			homedir: root,
+			findCommandsOnPath: () => [],
+			findNpmGlobalRoot: () => null,
 		});
 		assert.equal(found.packageDir, pkgDir);
 		assert.equal(found.version, "1.9.0");
-		assert.equal(found.source, "managed-install");
+		assert.equal(found.source, "env-managed-install");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("locatePiPackage prefers active PATH pi over leftover default ~/.pi/agent install", () => {
+	const root = makeTempDir("pi-zh-priority-");
+	try {
+		// Stale default managed install in homedir
+		const defaultAgentDir = path.join(root, ".pi", "agent");
+		const managedPkg = path.join(
+			defaultAgentDir,
+			"install",
+			"releases",
+			"1.8.0",
+			"node_modules",
+			"@earendil-works",
+			"pi-coding-agent",
+		);
+		createFakePiPackage(managedPkg, "1.8.0");
+		fs.mkdirSync(path.join(defaultAgentDir, "install"), { recursive: true });
+		fs.writeFileSync(path.join(defaultAgentDir, "install", "current-version"), "1.8.0", "utf8");
+
+		// Active npm shim on PATH
+		const npmPrefix = path.join(root, "npm-prefix");
+		const shimPkg = path.join(npmPrefix, "node_modules", "@earendil-works", "pi-coding-agent");
+		createFakePiPackage(shimPkg, "1.9.0");
+		fs.mkdirSync(npmPrefix, { recursive: true });
+		const shimCmd = path.join(npmPrefix, "pi.cmd");
+		fs.writeFileSync(shimCmd, "@echo off\n", "utf8");
+
+		const found = locatePiPackage({
+			env: {},
+			homedir: root,
+			findCommandsOnPath: () => [shimCmd],
+			findNpmGlobalRoot: () => null,
+		});
+		assert.equal(found.packageDir, shimPkg);
+		assert.equal(found.version, "1.9.0");
+		assert.equal(found.source, "path-shim");
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resolveFromCommandPath handles POSIX symlink and locatePiPackage falls back to npm global root", () => {
+	const root = makeTempDir("pi-zh-sym-");
+	try {
+		const globalRoot = path.join(root, "global-node-modules");
+		const globalPkg = path.join(globalRoot, "@earendil-works", "pi-coding-agent");
+		createFakePiPackage(globalPkg, "1.9.0");
+
+		// Fallback to npm global root when PATH has no match
+		const viaNpm = locatePiPackage({
+			env: {},
+			homedir: root,
+			findCommandsOnPath: () => [],
+			findNpmGlobalRoot: () => globalRoot,
+		});
+		assert.equal(viaNpm.packageDir, globalPkg);
+		assert.equal(viaNpm.source, "npm-global");
+
+		// Symlink resolution
+		const binDir = path.join(root, "usr-bin");
+		fs.mkdirSync(binDir, { recursive: true });
+		const linkPath = path.join(binDir, "pi");
+		const targetCli = path.join(globalPkg, "dist", "bundle", "cli.js");
+		try {
+			fs.symlinkSync(targetCli, linkPath);
+		} catch {
+			return; // Skip symlink check on unprivileged Windows hosts
+		}
+		const viaLink = resolveFromCommandPath(linkPath);
+		assert.equal(viaLink?.packageDir, globalPkg);
+		assert.equal(viaLink?.source, "path-realpath");
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
@@ -51,12 +128,10 @@ test("locatePiPackage resolves managed releases-v1 layout via PI_CODING_AGENT_DI
 test("locatePiPackage resolves --target for package dir, node_modules parent, and agent dir", () => {
 	const root = makeTempDir("pi-zh-target-");
 	try {
-		// 1. Direct package directory
 		const directPkg = path.join(root, "direct");
 		createFakePiPackage(directPkg, "1.9.0");
 		assert.equal(locatePiPackage({ target: directPkg }).source, "target-package");
 
-		// 2. Parent directory containing node_modules/@earendil-works/pi-coding-agent
 		const prefixDir = path.join(root, "prefix");
 		const nestedPkg = path.join(prefixDir, "node_modules", "@earendil-works", "pi-coding-agent");
 		createFakePiPackage(nestedPkg, "1.9.0");
@@ -64,7 +139,6 @@ test("locatePiPackage resolves --target for package dir, node_modules parent, an
 		assert.equal(viaPrefix.packageDir, nestedPkg);
 		assert.equal(viaPrefix.source, "target-node_modules");
 
-		// 3. Managed agent directory
 		const agentDir = path.join(root, "agent");
 		const managedPkg = path.join(
 			agentDir,
@@ -85,9 +159,10 @@ test("locatePiPackage resolves --target for package dir, node_modules parent, an
 	}
 });
 
-test("locatePiPackage throws clear error when explicit --target is invalid", () => {
+test("locatePiPackage rejects empty or invalid --target", () => {
 	const root = makeTempDir("pi-zh-missing-");
 	try {
+		assert.throws(() => locatePiPackage({ target: "" }), /非空目录路径/);
 		assert.throws(
 			() => locatePiPackage({ target: root }),
 			/未找到有效的 @earendil-works\/pi-coding-agent 包/,

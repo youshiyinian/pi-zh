@@ -9,6 +9,10 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: upstream-check
+  cancel-in-progress: false
+
 jobs:
   check-latest:
     runs-on: ubuntu-latest
@@ -36,7 +40,17 @@ jobs:
         run: |
           node -e '
             const fs = require("node:fs");
-            const r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
+            let r;
+            try {
+              r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
+            } catch (err) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "## Pi 上游版本兼容性巡检\n\n- 巡检输出解析失败: " + err.message + "\n");
+              process.exit(0);
+            }
+            if (r.code === "CLI_ERROR") {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "## Pi 上游版本兼容性巡检\n\n- 巡检执行失败: `" + (r.error || "unknown") + "`\n");
+              process.exit(0);
+            }
             const lines = [
               "## Pi 上游版本兼容性巡检",
               "",
@@ -52,6 +66,18 @@ jobs:
               lines.push("", "### 歧义规则", ...r.ambiguous.map(a => `- \`${a.id}\` (实际命中 ${a.actual})`));
             }
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+      - name: Fail if check errored before reporting drift
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
+            if (r.code === "CLI_ERROR") {
+              console.error("Upstream check failed:", r.error);
+              process.exit(1);
+            }
           '
 
       - name: Open or update upstream-drift issue on mismatch or missed rules
@@ -72,12 +98,12 @@ jobs:
 
             const { owner, repo } = context.repo;
             const versionTag = `[upstream ${report.targetVersion}]`;
-            const { data: openIssues } = await github.rest.issues.listForRepo({
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
               owner,
               repo,
               state: "open",
               labels: "upstream-drift",
-              per_page: 50,
+              per_page: 100,
             });
 
             const existing = openIssues.find((issue) => issue.title.includes(versionTag));

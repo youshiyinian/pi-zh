@@ -9,6 +9,22 @@ import { downloadNpmPackage } from "./upstream.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_JSON_PATH = path.resolve(__dirname, "..", "package.json");
 
+const ALLOWED_FLAGS_BY_COMMAND = {
+	apply: new Set(["target", "strict", "dryRun", "force", "json"]),
+	restore: new Set(["target", "force", "json"]),
+	status: new Set(["target", "json"]),
+	check: new Set(["target", "npm", "strict", "json"]),
+};
+
+const FLAG_CLI_NAMES = {
+	target: "--target",
+	npm: "--npm",
+	strict: "--strict",
+	dryRun: "--dry-run",
+	force: "--force",
+	json: "--json",
+};
+
 function getOwnVersion() {
 	try {
 		return JSON.parse(fs.readFileSync(PKG_JSON_PATH, "utf8")).version || "0.1.0";
@@ -33,9 +49,9 @@ function printHelp() {
 选项:
   --target <dir>    手动指定 pi 安装目录（包目录、包含 node_modules 的目录或 .pi/agent 目录）
   --npm [version]   仅用于 check：下载并检测指定 npm 版本（默认 latest，如 1.9.0）
-  --strict          严格模式：如有任何规则未命中或歧义则失败退出
+  --strict          用于 apply / check：如有任何规则未命中或歧义则失败退出
   --dry-run         仅用于 apply：演练并输出将修改的文件与命中统计，不写入磁盘
-  --force           仅用于 apply：即使检测到目标文件曾被外部修改也强制重打补丁
+  --force           用于 apply / restore：覆盖外部修改，或在跨版本后强制还原旧备份
   --json            以 JSON 格式输出结果
   -h, --help        显示帮助信息
   -v, --version     显示版本号
@@ -84,7 +100,11 @@ function parseCliArgs(argv) {
 			flags.target = next;
 			i++;
 		} else if (arg.startsWith("--target=")) {
-			flags.target = arg.slice("--target=".length);
+			const val = arg.slice("--target=".length);
+			if (!val) {
+				throw new Error("--target 需要提供非空目录路径");
+			}
+			flags.target = val;
 		} else if (arg === "--npm") {
 			const next = argv[i + 1];
 			if (next && !next.startsWith("-")) {
@@ -94,7 +114,11 @@ function parseCliArgs(argv) {
 				flags.npm = "latest";
 			}
 		} else if (arg.startsWith("--npm=")) {
-			flags.npm = arg.slice("--npm=".length) || "latest";
+			const val = arg.slice("--npm=".length);
+			if (!val) {
+				throw new Error("--npm= 需要提供非空版本号（或直接省略 = 使用 --npm）");
+			}
+			flags.npm = val;
 		} else if (arg.startsWith("-")) {
 			throw new Error(`未知选项: ${arg}`);
 		} else {
@@ -105,11 +129,32 @@ function parseCliArgs(argv) {
 	return { command: positional[0], extra: positional.slice(1), flags };
 }
 
+function validateCommandOptions(command, flags) {
+	const allowed = ALLOWED_FLAGS_BY_COMMAND[command];
+	if (!allowed) {
+		throw new Error(`未知命令: ${command}\n运行 "pi-zh --help" 查看可用命令。`);
+	}
+
+	for (const [key, cliName] of Object.entries(FLAG_CLI_NAMES)) {
+		const isSet = key === "target" || key === "npm" ? flags[key] !== undefined : Boolean(flags[key]);
+		if (isSet && !allowed.has(key)) {
+			throw new Error(`命令 "${command}" 不支持选项 ${cliName}`);
+		}
+	}
+
+	if (command === "check" && flags.target !== undefined && flags.npm !== undefined) {
+		throw new Error("--target 与 --npm 不能同时使用");
+	}
+}
+
 function formatRuleIssues(list, label) {
 	if (!list || list.length === 0) return "";
 	const preview = list
 		.slice(0, 12)
-		.map((item) => `  - ${item.id} (期望 ${item.expected.min}${item.expected.max !== item.expected.min ? `..${item.expected.max}` : ""}, 实际 ${item.actual})`)
+		.map(
+			(item) =>
+				`  - ${item.id} (期望 ${item.expected.min}${item.expected.max !== item.expected.min ? `..${item.expected.max}` : ""}, 实际 ${item.actual})`,
+		)
 		.join("\n");
 	const more = list.length > 12 ? `\n  ... 另有 ${list.length - 12} 条` : "";
 	return `\n${label} (${list.length}):\n${preview}${more}`;
@@ -121,13 +166,19 @@ function printHumanReport(action, data) {
 		console.log(`${prefix}汉化补丁执行完成`);
 		console.log(`  安装位置: ${data.packageDir}`);
 		console.log(`  定位方式: ${data.source}`);
-		console.log(`  Pi 版本 : ${data.targetVersion}${data.versionMismatch ? ` (规则基线 ${data.expectedVersion})` : ""}`);
-		console.log(`  规则统计: 命中 ${data.matchedCount}/${data.totalRules} | 未命中 ${data.missedCount} | 歧义跳过 ${data.ambiguousCount}`);
+		console.log(
+			`  Pi 版本 : ${data.targetVersion}${data.versionMismatch ? ` (规则基线 ${data.expectedVersion})` : ""}`,
+		);
+		console.log(
+			`  规则统计: 命中 ${data.matchedCount}/${data.totalRules} | 未命中 ${data.missedCount} | 歧义跳过 ${data.ambiguousCount}`,
+		);
 		console.log(`  修改文件: ${data.modifiedFiles.length} 个`);
 		if (data.missedCount > 0) console.log(formatRuleIssues(data.missed, "未命中规则"));
 		if (data.ambiguousCount > 0) console.log(formatRuleIssues(data.ambiguous, "歧义跳过规则"));
 		if (!data.dryRun && data.modifiedFiles.length > 0) {
-			console.log("\n提示: 可随时运行 `pi-zh restore` 一键还原；若后续执行了 `pi update`，重新运行 `pi-zh apply` 即可。");
+			console.log(
+				"\n提示: 可随时运行 `pi-zh restore` 一键还原；若后续执行了 `pi update`，重新运行 `pi-zh apply` 即可。",
+			);
 		}
 		return;
 	}
@@ -168,43 +219,62 @@ function printHumanReport(action, data) {
 
 	if (action === "check") {
 		console.log(`规则兼容性检查 (${data.source}):`);
-		console.log(`  Pi 版本 : ${data.targetVersion}${data.versionMismatch ? ` (规则基线 ${data.expectedVersion})` : ""}`);
-		console.log(`  规则统计: 命中 ${data.matchedCount}/${data.totalRules} | 未命中 ${data.missedCount} | 歧义 ${data.ambiguousCount}`);
+		console.log(
+			`  Pi 版本 : ${data.targetVersion}${data.versionMismatch ? ` (规则基线 ${data.expectedVersion})` : ""}`,
+		);
+		console.log(
+			`  规则统计: 命中 ${data.matchedCount}/${data.totalRules} | 未命中 ${data.missedCount} | 歧义 ${data.ambiguousCount}`,
+		);
 		console.log(`  涉及文件: ${data.modifiedFiles.length} 个`);
 		if (data.missedCount > 0) console.log(formatRuleIssues(data.missed, "未命中规则"));
 		if (data.ambiguousCount > 0) console.log(formatRuleIssues(data.ambiguous, "歧义规则"));
 	}
 }
 
+function emitJsonError(err) {
+	const report = err instanceof PatchError && err.report ? err.report : {};
+	console.log(
+		JSON.stringify(
+			{
+				...report,
+				ok: false,
+				code: err instanceof PatchError ? err.code : "CLI_ERROR",
+				error: err instanceof Error ? err.message : String(err),
+			},
+			null,
+			2,
+		),
+	);
+}
+
 /**
  * CLI entrypoint. Returns process exit code (0 on success, 1 on failure).
  */
 export async function runCli(argv) {
-	let parsed;
-	try {
-		parsed = parseCliArgs(argv);
-	} catch (err) {
-		console.error(`参数错误: ${err.message}\n运行 "pi-zh --help" 查看用法。`);
-		return 1;
-	}
-
-	const { command, extra, flags } = parsed;
-	if (flags.version) {
-		console.log(getOwnVersion());
-		return 0;
-	}
-	if (flags.help || !command) {
-		printHelp();
-		return 0;
-	}
-	if (extra.length > 0) {
-		console.error(`未知参数: ${extra.join(" ")}`);
-		return 1;
-	}
-
-	const piZhVersion = getOwnVersion();
+	const wantsJson = argv.includes("--json");
 
 	try {
+		const { command, extra, flags } = parseCliArgs(argv);
+
+		if (flags.version) {
+			if (wantsJson) {
+				console.log(JSON.stringify({ ok: true, version: getOwnVersion() }, null, 2));
+			} else {
+				console.log(getOwnVersion());
+			}
+			return 0;
+		}
+		if (flags.help || !command) {
+			printHelp();
+			return 0;
+		}
+		if (extra.length > 0) {
+			throw new Error(`未知参数: ${extra.join(" ")}`);
+		}
+
+		validateCommandOptions(command, flags);
+		const piZhVersion = getOwnVersion();
+
 		if (command === "apply") {
 			const located = locatePiPackage({ target: flags.target });
 			const report = applyPatch({
@@ -226,7 +296,10 @@ export async function runCli(argv) {
 
 		if (command === "restore") {
 			const located = locatePiPackage({ target: flags.target });
-			const report = restorePatch({ packageDir: located.packageDir });
+			const report = restorePatch({
+				packageDir: located.packageDir,
+				force: flags.force,
+			});
 			const out = { ...report, packageDir: located.packageDir, source: located.source };
 			if (flags.json) {
 				console.log(JSON.stringify(out, null, 2));
@@ -291,25 +364,14 @@ export async function runCli(argv) {
 			return out.ok ? 0 : 1;
 		}
 
-		console.error(`未知命令: ${command}\n运行 "pi-zh --help" 查看可用命令。`);
-		return 1;
+		throw new Error(`未知命令: ${command}\n运行 "pi-zh --help" 查看可用命令。`);
 	} catch (err) {
-		if (err instanceof PatchError && flags.json) {
-			console.log(
-				JSON.stringify(
-					{
-						ok: false,
-						code: err.code,
-						error: err.message,
-						...(err.report || {}),
-					},
-					null,
-					2,
-				),
-			);
+		if (wantsJson) {
+			emitJsonError(err);
 			return 1;
 		}
-		console.error(`错误: ${err.message}`);
+		const msg = err instanceof Error ? err.message : String(err);
+		console.error(`错误: ${msg}`);
 		if (err instanceof PatchError && err.report) {
 			if (err.report.missedCount > 0) console.error(formatRuleIssues(err.report.missed, "未命中规则"));
 			if (err.report.ambiguousCount > 0) console.error(formatRuleIssues(err.report.ambiguous, "歧义规则"));

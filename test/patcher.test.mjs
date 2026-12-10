@@ -25,16 +25,16 @@ function createTestBundle(initialFiles, version = "1.9.0") {
 	for (const [relPath, content] of Object.entries(initialFiles)) {
 		const abs = path.join(root, ...relPath.split("/"));
 		fs.mkdirSync(path.dirname(abs), { recursive: true });
-		fs.writeFileSync(abs, content, "utf8");
+		fs.writeFileSync(abs, content);
 	}
 	return root;
 }
 
-test("evaluateRules handles exact $ replacement safely and skips ambiguous matches", () => {
+test("evaluateRules handles exact $ replacement, expectedCount:0, surrogate regexes, and ambiguous skips", () => {
 	const files = new Map([
 		[
 			"dist/bundle/chunks/chunk-A.js",
-			'export const msg = `Use ${APP_NAME} $$ $1`; const dup = "Hello"; const dup2 = "Hello";',
+			'export const msg = `Use ${APP_NAME} $$ $1`; const dup = "Hello"; const dup2 = "Hello"; const emoji = "\uD83D\uDE00";',
 		],
 	]);
 	const rules = [
@@ -62,10 +62,27 @@ test("evaluateRules handles exact $ replacement safely and skips ambiguous match
 			to: 'dup = "已替换"',
 			expectedCount: 1,
 		},
+		{
+			id: "zero-expected-ok",
+			group: "test",
+			type: "exact",
+			from: '"Absent"',
+			to: '"缺失"',
+			expectedCount: 0,
+		},
+		{
+			id: "unicode-zero-width",
+			group: "test",
+			type: "regex",
+			from: /(?=not-found)/gu,
+			to: "",
+			expectedCount: 0,
+		},
 	];
 
 	const res = evaluateRules(files, rules);
-	assert.equal(res.matched.length, 2);
+	assert.equal(res.matched.length, 4);
+	assert.equal(res.missed.length, 0);
 	assert.equal(res.ambiguous.length, 1);
 	assert.equal(res.ambiguous[0].id, "ambiguous-rule");
 	const updated = res.workingFiles.get("dist/bundle/chunks/chunk-A.js");
@@ -82,20 +99,8 @@ test("applyPatch strict mode rejects missed/ambiguous rules without writing disk
 			locale: "zh-CN",
 			targetVersion: "1.9.0",
 			rules: [
-				{
-					id: "hit",
-					group: "test",
-					type: "exact",
-					from: '"Settings"',
-					to: '"设置"',
-				},
-				{
-					id: "miss",
-					group: "test",
-					type: "exact",
-					from: '"NonExistent"',
-					to: '"不存在"',
-				},
+				{ id: "hit", group: "test", type: "exact", from: '"Settings"', to: '"设置"' },
+				{ id: "miss", group: "test", type: "exact", from: '"NonExistent"', to: '"不存在"' },
 			],
 		};
 
@@ -162,14 +167,14 @@ test("applyPatch supports backup, idempotent re-apply, tampered guard, and byte-
 		// Restore byte-for-byte
 		const restored = restorePatch({ packageDir: root });
 		assert.equal(restored.restoredCount, 1);
-		assert.equal(sha256(fs.readFileSync(chunkPath, "utf8")), sha256(original));
+		assert.equal(sha256(fs.readFileSync(chunkPath)), sha256(Buffer.from(original, "utf8")));
 		assert.equal(fs.existsSync(path.join(root, ".pi-zh-backup")), false);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
 
-test("applyPatch rolls back automatically if modified file fails node --check", () => {
+test("applyPatch rolls back cleanly on first-run syntax error and preserves prior patch on re-apply syntax error", () => {
 	const original = 'export const msg = "Hello";\n';
 	const root = createTestBundle({ "dist/bundle/chunks/chunk-A.js": original });
 	const chunkPath = path.join(root, "dist/bundle/chunks/chunk-A.js");
@@ -177,23 +182,122 @@ test("applyPatch rolls back automatically if modified file fails node --check", 
 		const badPack = {
 			locale: "zh-CN",
 			targetVersion: "1.9.0",
-			rules: [
-				{
-					id: "broken-js",
-					group: "test",
-					type: "exact",
-					from: '"Hello"',
-					to: '"Broken', // missing closing quote -> invalid JS syntax
-				},
-			],
+			rules: [{ id: "broken-js", group: "test", type: "exact", from: '"Hello"', to: '"Broken' }],
 		};
 
+		// First apply syntax error -> restores original and removes backup
+		assert.throws(
+			() => applyPatch({ packageDir: root, localePack: badPack }),
+			(err) =>
+				err instanceof PatchError &&
+				err.code === "SYNTAX_CHECK_FAILED" &&
+				err.report?.ok === false,
+		);
+		assert.equal(fs.readFileSync(chunkPath, "utf8"), original);
+		assert.equal(fs.existsSync(path.join(root, ".pi-zh-backup")), false);
+
+		// Apply valid pack first
+		const goodPack = {
+			locale: "zh-CN",
+			targetVersion: "1.9.0",
+			rules: [{ id: "good-js", group: "test", type: "exact", from: '"Hello"', to: '"你好"' }],
+		};
+		applyPatch({ packageDir: root, localePack: goodPack, strict: true });
+		assert.equal(fs.readFileSync(chunkPath, "utf8"), 'export const msg = "你好";\n');
+
+		// Re-apply with broken pack -> preserves previous valid Chinese patch and manifest
 		assert.throws(
 			() => applyPatch({ packageDir: root, localePack: badPack }),
 			(err) => err instanceof PatchError && err.code === "SYNTAX_CHECK_FAILED",
 		);
-		assert.equal(fs.readFileSync(chunkPath, "utf8"), original);
-		assert.equal(fs.existsSync(path.join(root, ".pi-zh-backup")), false);
+		assert.equal(fs.readFileSync(chunkPath, "utf8"), 'export const msg = "你好";\n');
+		assert.equal(getPatchStatus({ packageDir: root, localePack: goodPack }).patched, true);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("restorePatch refuses cross-version overwrite unless force is set and preserves stale backup on zero-hit apply", () => {
+	const v1Original = 'export const msg = "Hello";\n';
+	const root = createTestBundle({ "dist/bundle/chunks/chunk-A.js": v1Original }, "1.9.0");
+	const chunkPath = path.join(root, "dist/bundle/chunks/chunk-A.js");
+	try {
+		const pack = {
+			locale: "zh-CN",
+			targetVersion: "1.9.0",
+			rules: [{ id: "hello", group: "test", type: "exact", from: '"Hello"', to: '"你好"' }],
+		};
+		applyPatch({ packageDir: root, localePack: pack, strict: true });
+
+		// Simulate upstream upgrade to 1.9.1 with different content while old .pi-zh-backup remains
+		fs.writeFileSync(
+			path.join(root, "package.json"),
+			JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.9.1", type: "module" }),
+			"utf8",
+		);
+		const v2Original = 'export const msg = "Greetings";\n';
+		fs.writeFileSync(chunkPath, v2Original, "utf8");
+
+		assert.equal(getPatchStatus({ packageDir: root, localePack: pack }).state, "upstream-updated");
+
+		// Zero-hit apply on 1.9.1 should not delete the stale backup prematurely
+		const zeroApply = applyPatch({ packageDir: root, localePack: pack });
+		assert.equal(zeroApply.matchedCount, 0);
+		assert.equal(fs.existsSync(path.join(root, ".pi-zh-backup", "manifest.json")), true);
+
+		// Cross-version restore refuses by default
+		assert.throws(
+			() => restorePatch({ packageDir: root }),
+			(err) => err instanceof PatchError && err.code === "VERSION_MISMATCH",
+		);
+		assert.equal(fs.readFileSync(chunkPath, "utf8"), v2Original);
+
+		// Force restore succeeds if explicitly requested
+		const forced = restorePatch({ packageDir: root, force: true });
+		assert.equal(forced.restoredCount, 1);
+		assert.equal(fs.readFileSync(chunkPath, "utf8"), v1Original);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("restorePatch and applyPatch reject manifest path traversal", () => {
+	const original = 'export const msg = "Hello";\n';
+	const root = createTestBundle({ "dist/bundle/chunks/chunk-A.js": original }, "1.9.0");
+	try {
+		const backupDir = path.join(root, ".pi-zh-backup", "files");
+		fs.mkdirSync(backupDir, { recursive: true });
+		const maliciousManifest = {
+			schemaVersion: 1,
+			piZhVersion: "0.1.0",
+			locale: "zh-CN",
+			targetVersion: "1.9.0",
+			appliedAt: new Date().toISOString(),
+			files: {
+				"../../escaped.js": {
+					originalSha256: sha256(Buffer.from("x")),
+					patchedSha256: sha256(Buffer.from("x")),
+				},
+			},
+		};
+		fs.writeFileSync(
+			path.join(root, ".pi-zh-backup", "manifest.json"),
+			JSON.stringify(maliciousManifest),
+			"utf8",
+		);
+
+		assert.throws(
+			() => restorePatch({ packageDir: root }),
+			(err) => err instanceof PatchError && err.code === "UNSAFE_PATH",
+		);
+		assert.throws(
+			() =>
+				applyPatch({
+					packageDir: root,
+					localePack: { locale: "zh-CN", targetVersion: "1.9.0", rules: [] },
+				}),
+			(err) => err instanceof PatchError && err.code === "UNSAFE_PATH",
+		);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}

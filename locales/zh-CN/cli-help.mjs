@@ -21,7 +21,7 @@ export const cliHelpRules = [
 		expectedCount: 1,
 	},
 	{
-		id: "cli-help/options",
+		id: "cli-help/options-core",
 		group: "cli-help",
 		upstreamFile: "packages/coding-agent/src/cli/args.ts",
 		type: "exact",
@@ -32,8 +32,23 @@ export const cliHelpRules = [
   --system-prompt <text>         System prompt (default: coding assistant prompt)
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Output mode: text (default), json, or rpc
-  --print, -p                    Non-interactive mode: process prompt and exit
-  --continue, -c                 Continue the most recent session for the current directory
+  --print, -p                    Non-interactive mode: process prompt and exit`,
+		to: `\${source_default.bold("选项:")}
+  --provider <name>              用于 --model 查找的供应商（需配合 --model）
+  --model <pattern>              模型匹配模式或 ID（支持 "provider/id" 及可选 ":<thinking>"）
+  --api-key <key>                API 密钥（默认读取环境变量）
+  --system-prompt <text>         系统提示词（默认：编程助手提示词）
+  --append-system-prompt <text>  向系统提示词追加文本或文件内容（可多次使用）
+  --mode <mode>                  输出模式：text（默认）、json 或 rpc
+  --print, -p                    非交互模式：处理提示词后退出`,
+		expectedCount: 1,
+	},
+	{
+		id: "cli-help/options-session",
+		group: "cli-help",
+		upstreamFile: "packages/coding-agent/src/cli/args.ts",
+		type: "exact",
+		from: `  --continue, -c                 Continue the most recent session for the current directory
   --resume, -r                   Pick a session to resume
   --session <path|id>            Open a session by file path or full/partial ID
   --session-id <id>              Use the current directory's existing session with the ID, creating it otherwise
@@ -43,16 +58,49 @@ export const cliHelpRules = [
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
-                                 Supports globs (anthropic/*, *sonnet*) and fuzzy matching
-  --no-tools, -nt                Disable all tools by default (built-in and extension)
+                                 Supports globs (anthropic/*, *sonnet*) and fuzzy matching`,
+		to: `  --continue, -c                 继续当前目录最近一次会话
+  --resume, -r                   选择要恢复的会话
+  --session <path|id>            按文件路径或完整/部分 ID 打开会话
+  --session-id <id>              使用当前目录中匹配该 ID 的已有会话，不存在则新建
+  --fork <path|id>               按路径或 ID 将会话分叉到当前目录
+  --session-dir <dir>            会话存储与查找目录（覆盖 \${ENV_SESSION_DIR} 与 sessionDir 设置）
+  --agent-dir <dir>              设置、认证与资源的配置目录（覆盖 \${ENV_AGENT_DIR}）
+  --no-session                   不保存会话（临时会话）
+  --name, -n <name>              设置会话显示名称
+  --models <patterns>            逗号分隔的模型列表，用于 Ctrl+P 轮换
+                                 支持通配符（anthropic/*、*sonnet*）与模糊匹配`,
+		expectedCount: 1,
+	},
+	{
+		id: "cli-help/options-tools",
+		group: "cli-help",
+		upstreamFile: "packages/coding-agent/src/cli/args.ts",
+		type: "exact",
+		from: `  --no-tools, -nt                Disable all tools by default (built-in and extension)
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
   --tools, -t <tools>            Comma-separated allowlist of tool names or patterns (*) to enable
                                  Keeps MCP tools unless an entry starts with mcp__
                                  Only +name/-name entries add to or remove from the defaults
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*) to disable
                                  Applies to all tools, MCP tools included
-  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
-  --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
+  --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max`,
+		to: `  --no-tools, -nt                默认禁用所有工具（内置与扩展）
+  --no-builtin-tools, -nbt       默认禁用内置工具，但保留扩展/自定义工具
+  --tools, -t <tools>            逗号分隔的允许工具名或通配符（*）白名单
+                                 除非条目以 mcp__ 开头，否则保留 MCP 工具
+                                 仅使用 +name/-name 时在默认工具基础上增减
+  --exclude-tools, -xt <tools>   逗号分隔的禁用工具名或通配符（*）黑名单
+                                 对所有工具生效，包含 MCP 工具
+  --thinking <level>             设置思考级别：off, minimal, low, medium, high, xhigh, max`,
+		expectedCount: 1,
+	},
+	{
+		id: "cli-help/options-resources",
+		group: "cli-help",
+		upstreamFile: "packages/coding-agent/src/cli/args.ts",
+		type: "exact",
+		from: `  --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)
   --no-mcp                       Disable built-in MCP support: no servers connect and no MCP tools
   --skill <path>                 Load a skill file or directory (can be used multiple times)
@@ -62,8 +110,26 @@ export const cliHelpRules = [
   --theme <path>                 Load a theme file or directory (can be used multiple times)
   --use-theme <name[/name]>      Set the initial interactive theme for this run
   --no-themes                    Disable theme discovery and loading
-  --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery and loading
-  --export <file> [output]       Export session file to HTML and exit
+  --no-context-files, -nc        Disable AGENTS.md and CLAUDE.md discovery and loading`,
+		to: `  --extension, -e <path>         加载扩展文件或 builtin:<name>（可多次使用）
+  --no-extensions, -ne           禁用扩展自动发现与内置扩展（显式 -e 路径仍生效）
+  --no-mcp                       禁用内置 MCP 支持：不连接服务器也不加载 MCP 工具
+  --skill <path>                 加载 Skill 文件或目录（可多次使用）
+  --no-skills, -ns               禁用 Skills 自动发现与加载
+  --prompt-template <path>       加载提示词模板文件或目录（可多次使用）
+  --no-prompt-templates, -np     禁用提示词模板自动发现与加载
+  --theme <path>                 加载主题文件或目录（可多次使用）
+  --use-theme <name[/name]>      设置本次运行的初始交互主题
+  --no-themes                    禁用主题自动发现与加载
+  --no-context-files, -nc        禁用 AGENTS.md 与 CLAUDE.md 自动发现与加载`,
+		expectedCount: 1,
+	},
+	{
+		id: "cli-help/options-runtime-and-footer",
+		group: "cli-help",
+		upstreamFile: "packages/coding-agent/src/cli/args.ts",
+		type: "exact",
+		from: `  --export <file> [output]       Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --tui-mode <mode>              TUI mode: fullscreen (default) or regular
@@ -75,45 +141,7 @@ export const cliHelpRules = [
   --version, -v                  Show version number
 
 Extensions can register additional flags (e.g., --plan from plan-mode extension).\${extensionFlagsText}`,
-		to: `\${source_default.bold("选项:")}
-  --provider <name>              用于 --model 查找的供应商（需配合 --model）
-  --model <pattern>              模型匹配模式或 ID（支持 "provider/id" 及可选 ":<thinking>"）
-  --api-key <key>                API 密钥（默认读取环境变量）
-  --system-prompt <text>         系统提示词（默认：编程助手提示词）
-  --append-system-prompt <text>  向系统提示词追加文本或文件内容（可多次使用）
-  --mode <mode>                  输出模式：text（默认）、json 或 rpc
-  --print, -p                    非交互模式：处理提示词后退出
-  --continue, -c                 继续当前目录最近一次会话
-  --resume, -r                   选择要恢复的会话
-  --session <path|id>            按文件路径或完整/部分 ID 打开会话
-  --session-id <id>              使用当前目录中匹配该 ID 的已有会话，不存在则新建
-  --fork <path|id>               按路径或 ID 将会话分叉到当前目录
-  --session-dir <dir>            会话存储与查找目录（覆盖 \${ENV_SESSION_DIR} 与 sessionDir 设置）
-  --agent-dir <dir>              设置、认证与资源的配置目录（覆盖 \${ENV_AGENT_DIR}）
-  --no-session                   不保存会话（临时会话）
-  --name, -n <name>              设置会话显示名称
-  --models <patterns>            逗号分隔的模型列表，用于 Ctrl+P 轮换
-                                 支持通配符（anthropic/*、*sonnet*）与模糊匹配
-  --no-tools, -nt                默认禁用所有工具（内置与扩展）
-  --no-builtin-tools, -nbt       默认禁用内置工具，但保留扩展/自定义工具
-  --tools, -t <tools>            逗号分隔的允许工具名或通配符（*）白名单
-                                 除非条目以 mcp__ 开头，否则保留 MCP 工具
-                                 仅使用 +name/-name 时在默认工具基础上增减
-  --exclude-tools, -xt <tools>   逗号分隔的禁用工具名或通配符（*）黑名单
-                                 对所有工具生效，包含 MCP 工具
-  --thinking <level>             设置思考级别：off, minimal, low, medium, high, xhigh, max
-  --extension, -e <path>         加载扩展文件或 builtin:<name>（可多次使用）
-  --no-extensions, -ne           禁用扩展自动发现与内置扩展（显式 -e 路径仍生效）
-  --no-mcp                       禁用内置 MCP 支持：不连接服务器也不加载 MCP 工具
-  --skill <path>                 加载 Skill 文件或目录（可多次使用）
-  --no-skills, -ns               禁用 Skills 自动发现与加载
-  --prompt-template <path>       加载提示词模板文件或目录（可多次使用）
-  --no-prompt-templates, -np     禁用提示词模板自动发现与加载
-  --theme <path>                 加载主题文件或目录（可多次使用）
-  --use-theme <name[/name]>      设置本次运行的初始交互主题
-  --no-themes                    禁用主题自动发现与加载
-  --no-context-files, -nc        禁用 AGENTS.md 与 CLAUDE.md 自动发现与加载
-  --export <file> [output]       将会话导出为 HTML 并退出
+		to: `  --export <file> [output]       将会话导出为 HTML 并退出
   --list-models [search]         列出可用模型（可选模糊搜索）
   --verbose                      强制详细启动输出（覆盖 quietStartup 设置）
   --tui-mode <mode>              TUI 模式：fullscreen（默认）或 regular

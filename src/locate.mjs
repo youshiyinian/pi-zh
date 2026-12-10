@@ -73,7 +73,7 @@ function tryResolveExplicitTarget(target) {
 	);
 }
 
-function findCommandsOnPath(commandName, platform = process.platform) {
+function defaultFindCommandsOnPath(commandName, platform = process.platform) {
 	const tool = platform === "win32" ? "where.exe" : "which";
 	const args = platform === "win32" ? [commandName] : ["-a", commandName];
 	const res = spawnSync(tool, args, { encoding: "utf8", windowsHide: true });
@@ -84,7 +84,7 @@ function findCommandsOnPath(commandName, platform = process.platform) {
 		.filter(Boolean);
 }
 
-function resolveFromCommandPath(cmdPath) {
+export function resolveFromCommandPath(cmdPath) {
 	const absCmd = path.resolve(cmdPath);
 	const binDir = path.dirname(absCmd);
 	if (path.basename(binDir).toLowerCase() === "bin") {
@@ -115,7 +115,7 @@ function resolveFromCommandPath(cmdPath) {
 	return null;
 }
 
-function findNpmGlobalRoot(platform = process.platform) {
+function defaultFindNpmGlobalRoot(platform = process.platform) {
 	const npmCmd = platform === "win32" ? "npm.cmd" : "npm";
 	const res = spawnSync(npmCmd, ["root", "-g"], {
 		encoding: "utf8",
@@ -128,32 +128,46 @@ function findNpmGlobalRoot(platform = process.platform) {
 
 /**
  * Locate the installed @earendil-works/pi-coding-agent package directory.
- * @param {{ target?: string, env?: NodeJS.ProcessEnv, homedir?: string }} [options]
- * @returns {{ packageDir: string, version: string, source: string }}
+ * Discovery order:
+ * 1. Explicit `target`
+ * 2. Explicit `env.PI_CODING_AGENT_DIR` managed install
+ * 3. Active `pi` on PATH (managed launcher, Windows shim, or POSIX symlink)
+ * 4. Default `~/.pi/agent` managed install
+ * 5. Global `npm root -g`
  */
 export function locatePiPackage(options = {}) {
-	const { target, env = process.env, homedir = os.homedir() } = options;
+	const {
+		target,
+		env = process.env,
+		homedir = os.homedir(),
+		findCommandsOnPath = defaultFindCommandsOnPath,
+		findNpmGlobalRoot = defaultFindNpmGlobalRoot,
+	} = options;
 
-	if (target) {
+	if (target !== undefined) {
+		if (!target) {
+			throw new Error("--target 需要提供非空目录路径。");
+		}
 		return tryResolveExplicitTarget(target);
 	}
 
-	// 1. Official managed install (PI_CODING_AGENT_DIR or ~/.pi/agent)
-	const defaultAgentDir = env.PI_CODING_AGENT_DIR
-		? path.resolve(env.PI_CODING_AGENT_DIR)
-		: path.join(homedir, ".pi", "agent");
-	const managed = resolveManagedInstall(defaultAgentDir);
-	if (managed) {
-		return { ...managed, source: "managed-install" };
+	if (env.PI_CODING_AGENT_DIR) {
+		const envManaged = resolveManagedInstall(path.resolve(env.PI_CODING_AGENT_DIR));
+		if (envManaged) {
+			return { ...envManaged, source: "env-managed-install" };
+		}
 	}
 
-	// 2. Resolve `pi` executable on PATH
 	for (const cmdPath of findCommandsOnPath("pi")) {
 		const hit = resolveFromCommandPath(cmdPath);
 		if (hit) return hit;
 	}
 
-	// 3. Fallback to global npm root
+	const defaultManaged = resolveManagedInstall(path.join(homedir, ".pi", "agent"));
+	if (defaultManaged) {
+		return { ...defaultManaged, source: "managed-install" };
+	}
+
 	const npmRoot = findNpmGlobalRoot();
 	if (npmRoot) {
 		const globalPkg = validatePiPackageDir(

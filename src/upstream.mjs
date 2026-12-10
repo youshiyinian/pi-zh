@@ -8,7 +8,10 @@ const TARGET_PACKAGE = "@earendil-works/pi-coding-agent";
 function parseOctal(buf, start, end) {
 	const raw = buf.subarray(start, end).toString("utf8").replace(/\0.*$/, "").trim();
 	if (!raw) return 0;
-	return Number.parseInt(raw, 8) || 0;
+	if (!/^[0-7]+$/.test(raw)) {
+		throw new Error(`Tarball header contains invalid octal size: ${raw}`);
+	}
+	return Number.parseInt(raw, 8);
 }
 
 function readCString(buf, start, end) {
@@ -52,9 +55,21 @@ function safeJoinInside(rootDir, relativeTarPath) {
 	return resolvedTarget;
 }
 
+function resolveEffectiveSize(headerSize, paxSizeStr, entryLabel) {
+	if (paxSizeStr === undefined) return headerSize;
+	if (!/^\d+$/.test(paxSizeStr)) {
+		throw new Error(`Tarball PAX size is invalid for ${entryLabel}: ${paxSizeStr}`);
+	}
+	const parsed = Number(paxSizeStr);
+	if (!Number.isSafeInteger(parsed) || parsed < 0) {
+		throw new Error(`Tarball PAX size out of range for ${entryLabel}: ${paxSizeStr}`);
+	}
+	return parsed;
+}
+
 /**
  * Extract a decompressed tar Buffer into destDir.
- * Supports ustar prefix, GNU LongName ('L'), and PAX extended headers ('x'/'g').
+ * Supports ustar prefix, GNU LongName ('L'), PAX extended headers ('x'/'g' incl. size), and truncation checks.
  */
 export function extractTarBuffer(tarBuffer, destDir) {
 	let offset = 0;
@@ -65,17 +80,27 @@ export function extractTarBuffer(tarBuffer, destDir) {
 	while (offset + 512 <= tarBuffer.length) {
 		const header = tarBuffer.subarray(offset, offset + 512);
 		if (header.every((b) => b === 0)) {
-			break;
+			return;
 		}
 
 		const namePart = readCString(header, 0, 100);
 		const prefixPart = readCString(header, 345, 500);
 		const typeflag = String.fromCharCode(header[156] || 0);
-		const size = parseOctal(header, 124, 136);
+		const headerSize = parseOctal(header, 124, 136);
 		offset += 512;
 
-		const data = tarBuffer.subarray(offset, offset + size);
-		offset += Math.ceil(size / 512) * 512;
+		const isMetaHeader = typeflag === "L" || typeflag === "x" || typeflag === "g";
+		const entrySize = isMetaHeader
+			? headerSize
+			: resolveEffectiveSize(headerSize, paxNext.size ?? paxGlobal.size, namePart || "<entry>");
+		const paddedSize = Math.ceil(entrySize / 512) * 512;
+
+		if (offset + entrySize > tarBuffer.length || offset + paddedSize > tarBuffer.length) {
+			throw new Error(`Tarball entry is truncated: ${namePart || "<entry>"}`);
+		}
+
+		const data = tarBuffer.subarray(offset, offset + entrySize);
+		offset += paddedSize;
 
 		if (typeflag === "L") {
 			gnuLongName = data.toString("utf8").replace(/\0+$/, "");
@@ -104,6 +129,13 @@ export function extractTarBuffer(tarBuffer, destDir) {
 		} else if (typeflag === "0" || typeflag === "\0") {
 			fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 			fs.writeFileSync(targetPath, data);
+		}
+	}
+
+	if (offset < tarBuffer.length) {
+		const trailing = tarBuffer.subarray(offset);
+		if (!trailing.every((b) => b === 0)) {
+			throw new Error("Tarball archive ended unexpectedly with a truncated header block");
 		}
 	}
 }

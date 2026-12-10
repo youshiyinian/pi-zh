@@ -7,6 +7,8 @@ const BACKUP_DIR_NAME = ".pi-zh-backup";
 const MANIFEST_FILE_NAME = "manifest.json";
 const SKIPPED_FILES = new Set(["cli.js", "codemode-worker.js", "image-resize-worker.js"]);
 
+let atomicWriteCounter = 0;
+
 export class PatchError extends Error {
 	constructor(message, code, report = null) {
 		super(message);
@@ -24,8 +26,84 @@ function toPosixRel(rootDir, absPath) {
 	return path.relative(rootDir, absPath).split(path.sep).join("/");
 }
 
-function fromPosixRel(rootDir, relPath) {
-	return path.join(rootDir, ...relPath.split("/"));
+/**
+ * Validate that a manifest/bundle relative path stays strictly inside dist/bundle/.
+ */
+export function assertSafeRelativePath(relPath) {
+	if (
+		typeof relPath !== "string" ||
+		relPath.length === 0 ||
+		relPath.includes("\0") ||
+		relPath.includes("\\") ||
+		relPath.startsWith("/")
+	) {
+		throw new PatchError(`非法的补丁相对路径: ${String(relPath)}`, "UNSAFE_PATH");
+	}
+	const segments = relPath.split("/");
+	if (segments.some((s) => s === "" || s === "." || s === "..")) {
+		throw new PatchError(`非法的补丁相对路径: ${relPath}`, "UNSAFE_PATH");
+	}
+	if (!relPath.startsWith("dist/bundle/") || !relPath.endsWith(".js")) {
+		throw new PatchError(`补丁路径超出 dist/bundle 范围: ${relPath}`, "UNSAFE_PATH");
+	}
+}
+
+function safeResolveInside(rootDir, relPath, validateBundlePrefix = true) {
+	if (validateBundlePrefix) {
+		assertSafeRelativePath(relPath);
+	}
+	const resolvedRoot = path.resolve(rootDir);
+	const resolvedTarget = path.resolve(resolvedRoot, ...relPath.split("/"));
+	if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+		throw new PatchError(`路径越界: ${relPath}`, "UNSAFE_PATH");
+	}
+	return resolvedTarget;
+}
+
+/**
+ * Ensure target path is not a symlink and its existing ancestor chain stays inside realRoot.
+ */
+function assertNotSymlinkOrEscape(rootDir, absPath) {
+	const realRoot = fs.realpathSync(rootDir);
+	const relFromRoot = path.relative(path.resolve(rootDir), path.resolve(absPath));
+	if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+		throw new PatchError(`目标路径越出包目录: ${absPath}`, "UNSAFE_PATH");
+	}
+
+	let cur = path.resolve(rootDir);
+	for (const seg of relFromRoot.split(path.sep)) {
+		cur = path.join(cur, seg);
+		if (fs.existsSync(cur)) {
+			const stat = fs.lstatSync(cur);
+			if (stat.isSymbolicLink()) {
+				throw new PatchError(`拒绝通过符号链接或目录联接写入: ${cur}`, "UNSAFE_PATH");
+			}
+			const realCur = fs.realpathSync(cur);
+			if (realCur !== realRoot && !realCur.startsWith(realRoot + path.sep)) {
+				throw new PatchError(`实际路径越出包目录: ${cur}`, "UNSAFE_PATH");
+			}
+		}
+	}
+}
+
+function writeFileAtomic(absPath, data) {
+	const dir = path.dirname(absPath);
+	fs.mkdirSync(dir, { recursive: true });
+	const tmpPath = path.join(
+		dir,
+		`${path.basename(absPath)}.pi-zh.tmp.${process.pid}.${atomicWriteCounter++}`,
+	);
+	try {
+		fs.writeFileSync(tmpPath, data);
+		fs.renameSync(tmpPath, absPath);
+	} catch (err) {
+		try {
+			fs.rmSync(tmpPath, { force: true });
+		} catch {
+			// Ignore temp cleanup failures.
+		}
+		throw err;
+	}
 }
 
 /**
@@ -46,7 +124,9 @@ export function collectBundleFiles(packageDir) {
 			if (!entry.isFile()) continue;
 			if (!entry.name.endsWith(".js")) continue;
 			if (SKIPPED_FILES.has(entry.name)) continue;
-			results.push(toPosixRel(packageDir, path.join(dir, entry.name)));
+			const relPath = toPosixRel(packageDir, path.join(dir, entry.name));
+			assertSafeRelativePath(relPath);
+			results.push(relPath);
 		}
 	}
 	return results.sort();
@@ -106,7 +186,10 @@ function countRegexMatches(haystack, regex) {
 	let match;
 	while ((match = re.exec(haystack)) !== null) {
 		count++;
-		if (match[0].length === 0) re.lastIndex++;
+		if (match[0].length === 0) {
+			const cp = haystack.codePointAt(re.lastIndex);
+			re.lastIndex += cp !== undefined && cp > 0xffff ? 2 : 1;
+		}
 	}
 	return count;
 }
@@ -141,18 +224,18 @@ export function evaluateRules(filesContentMap, rules) {
 			}
 		}
 
-		if (totalCount === 0) {
-			missed.push({ id: rule.id, group: rule.group, expected: { min, max }, actual: 0 });
-			continue;
-		}
 		if (totalCount < min || totalCount > max) {
-			ambiguous.push({
-				id: rule.id,
-				group: rule.group,
-				expected: { min, max },
-				actual: totalCount,
-				files: fileHits.map((h) => h.relPath),
-			});
+			if (totalCount === 0) {
+				missed.push({ id: rule.id, group: rule.group, expected: { min, max }, actual: 0 });
+			} else {
+				ambiguous.push({
+					id: rule.id,
+					group: rule.group,
+					expected: { min, max },
+					actual: totalCount,
+					files: fileHits.map((h) => h.relPath),
+				});
+			}
 			continue;
 		}
 
@@ -203,7 +286,9 @@ function readTargetVersion(packageDir) {
 function readManifestIfExists(packageDir) {
 	const manifestPath = path.join(packageDir, BACKUP_DIR_NAME, MANIFEST_FILE_NAME);
 	if (!fs.existsSync(manifestPath)) return null;
-	return JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+	assertNotSymlinkOrEscape(packageDir, manifestPath);
+	const raw = fs.readFileSync(manifestPath);
+	return { parsed: JSON.parse(raw.toString("utf8")), raw };
 }
 
 function checkEsmSyntax(absFilePath) {
@@ -218,28 +303,33 @@ function checkEsmSyntax(absFilePath) {
 }
 
 /**
- * Read baseline original file contents, verifying existing backup state if present.
+ * Read baseline original file contents (as Buffers + UTF-8 text), verifying existing backup state.
  */
 function loadBaselineFiles(packageDir, bundleFiles, currentVersion, force) {
-	const manifest = readManifestIfExists(packageDir);
+	const manifestInfo = readManifestIfExists(packageDir);
+	const manifest = manifestInfo?.parsed ?? null;
 	const backupFilesRoot = path.join(packageDir, BACKUP_DIR_NAME, "files");
-	const baseline = new Map();
+	const baselineBytes = new Map();
+	const baselineText = new Map();
 	let activeManifest = null;
 
 	if (manifest && manifest.targetVersion === currentVersion) {
 		activeManifest = manifest;
 		for (const [relPath, hashes] of Object.entries(manifest.files || {})) {
-			const targetAbs = fromPosixRel(packageDir, relPath);
-			const backupAbs = fromPosixRel(backupFilesRoot, relPath);
+			const targetAbs = safeResolveInside(packageDir, relPath);
+			const backupAbs = safeResolveInside(backupFilesRoot, relPath);
+			assertNotSymlinkOrEscape(packageDir, targetAbs);
+			assertNotSymlinkOrEscape(packageDir, backupAbs);
+
 			if (!fs.existsSync(backupAbs)) {
 				throw new PatchError(`备份文件缺失: ${relPath}，无法安全重打补丁`, "BACKUP_CORRUPT");
 			}
-			const backupContent = fs.readFileSync(backupAbs, "utf8");
-			if (sha256(backupContent) !== hashes.originalSha256) {
+			const backupBytes = fs.readFileSync(backupAbs);
+			if (sha256(backupBytes) !== hashes.originalSha256) {
 				throw new PatchError(`备份文件校验失败: ${relPath}`, "BACKUP_CORRUPT");
 			}
 			if (!force && fs.existsSync(targetAbs)) {
-				const diskHash = sha256(fs.readFileSync(targetAbs, "utf8"));
+				const diskHash = sha256(fs.readFileSync(targetAbs));
 				if (diskHash !== hashes.patchedSha256 && diskHash !== hashes.originalSha256) {
 					throw new PatchError(
 						`检测到文件已被外部修改 (${relPath})，请先执行 restore 或使用 --force 覆盖`,
@@ -247,17 +337,28 @@ function loadBaselineFiles(packageDir, bundleFiles, currentVersion, force) {
 					);
 				}
 			}
-			baseline.set(relPath, backupContent);
+			baselineBytes.set(relPath, backupBytes);
+			baselineText.set(relPath, backupBytes.toString("utf8"));
 		}
 	}
 
 	for (const relPath of bundleFiles) {
-		if (!baseline.has(relPath)) {
-			baseline.set(relPath, fs.readFileSync(fromPosixRel(packageDir, relPath), "utf8"));
+		if (!baselineBytes.has(relPath)) {
+			const targetAbs = safeResolveInside(packageDir, relPath);
+			assertNotSymlinkOrEscape(packageDir, targetAbs);
+			const raw = fs.readFileSync(targetAbs);
+			baselineBytes.set(relPath, raw);
+			baselineText.set(relPath, raw.toString("utf8"));
 		}
 	}
 
-	return { baseline, previousManifest: activeManifest, staleManifest: manifest && !activeManifest ? manifest : null };
+	return {
+		baselineBytes,
+		baselineText,
+		previousManifest: activeManifest,
+		previousManifestRaw: activeManifest ? manifestInfo.raw : null,
+		staleManifest: manifest && !activeManifest ? manifest : null,
+	};
 }
 
 /**
@@ -266,8 +367,8 @@ function loadBaselineFiles(packageDir, bundleFiles, currentVersion, force) {
 export function checkPatch({ packageDir, localePack, strict = false, force = false }) {
 	const targetVersion = readTargetVersion(packageDir);
 	const bundleFiles = collectBundleFiles(packageDir);
-	const { baseline } = loadBaselineFiles(packageDir, bundleFiles, targetVersion, force);
-	const evalResult = evaluateRules(baseline, localePack.rules);
+	const { baselineText } = loadBaselineFiles(packageDir, bundleFiles, targetVersion, force);
+	const evalResult = evaluateRules(baselineText, localePack.rules);
 	const ok = !strict || (evalResult.missed.length === 0 && evalResult.ambiguous.length === 0);
 
 	return {
@@ -288,7 +389,7 @@ export function checkPatch({ packageDir, localePack, strict = false, force = fal
 }
 
 /**
- * Apply localization patch in-place with full backup, syntax validation, and automatic rollback on failure.
+ * Apply localization patch in-place with atomic writes, full backup, syntax validation, and rollback.
  */
 export function applyPatch({
 	packageDir,
@@ -300,13 +401,14 @@ export function applyPatch({
 }) {
 	const targetVersion = readTargetVersion(packageDir);
 	const bundleFiles = collectBundleFiles(packageDir);
-	const { baseline, previousManifest, staleManifest } = loadBaselineFiles(
-		packageDir,
-		bundleFiles,
-		targetVersion,
-		force,
-	);
-	const evalResult = evaluateRules(baseline, localePack.rules);
+	const {
+		baselineBytes,
+		baselineText,
+		previousManifest,
+		previousManifestRaw,
+		staleManifest,
+	} = loadBaselineFiles(packageDir, bundleFiles, targetVersion, force);
+	const evalResult = evaluateRules(baselineText, localePack.rules);
 
 	const report = {
 		ok: true,
@@ -339,66 +441,121 @@ export function applyPatch({
 
 	const backupDir = path.join(packageDir, BACKUP_DIR_NAME);
 	const backupFilesRoot = path.join(backupDir, "files");
-
-	// Clear stale backup from an older upstream version after `pi update`.
-	if (staleManifest) {
-		fs.rmSync(backupDir, { recursive: true, force: true });
-	}
-
+	const manifestPath = path.join(backupDir, MANIFEST_FILE_NAME);
 	const modifiedSet = new Set(evalResult.modifiedFiles);
 
-	// If a previously patched file is no longer modified by the current rules, restore it to original.
+	// If upstream upgraded and no rules matched the new version, preserve stale backup instead of wiping it.
+	if (evalResult.modifiedFiles.length === 0 && !previousManifest) {
+		return report;
+	}
+
+	const leavingPreviousFiles = [];
 	if (previousManifest) {
 		for (const relPath of Object.keys(previousManifest.files || {})) {
 			if (!modifiedSet.has(relPath)) {
-				const orig = baseline.get(relPath);
-				if (typeof orig === "string") {
-					fs.writeFileSync(fromPosixRel(packageDir, relPath), orig, "utf8");
-				}
-				const staleBackupFile = fromPosixRel(backupFilesRoot, relPath);
-				if (fs.existsSync(staleBackupFile)) {
-					fs.rmSync(staleBackupFile, { force: true });
-				}
+				leavingPreviousFiles.push(relPath);
 			}
 		}
 	}
 
-	if (evalResult.modifiedFiles.length === 0) {
-		if (fs.existsSync(backupDir)) {
-			fs.rmSync(backupDir, { recursive: true, force: true });
+	// Snapshot current on-disk bytes for every file we are about to touch so rollback preserves pre-run state.
+	const preRunSnapshots = new Map();
+	for (const relPath of [...evalResult.modifiedFiles, ...leavingPreviousFiles]) {
+		const targetAbs = safeResolveInside(packageDir, relPath);
+		assertNotSymlinkOrEscape(packageDir, targetAbs);
+		if (fs.existsSync(targetAbs)) {
+			preRunSnapshots.set(relPath, fs.readFileSync(targetAbs));
 		}
+	}
+
+	// If replacing an old version's stale backup, remove it before writing the new version's backups.
+	if (staleManifest) {
+		assertNotSymlinkOrEscape(packageDir, backupDir);
+		fs.rmSync(backupDir, { recursive: true, force: true });
+	}
+
+	if (evalResult.modifiedFiles.length === 0) {
+		// Only possible when previousManifest had files and new rules modify 0 files: restore and remove backup.
+		const touchedFiles = new Set();
+		try {
+			for (const relPath of leavingPreviousFiles) {
+				const targetAbs = safeResolveInside(packageDir, relPath);
+				const origBytes = baselineBytes.get(relPath);
+				if (origBytes) {
+					touchedFiles.add(relPath);
+					writeFileAtomic(targetAbs, origBytes);
+				}
+			}
+		} catch (err) {
+			for (const relPath of touchedFiles) {
+				const snap = preRunSnapshots.get(relPath);
+				if (snap) {
+					try {
+						writeFileAtomic(safeResolveInside(packageDir, relPath), snap);
+					} catch {
+						// Best effort rollback.
+					}
+				}
+			}
+			throw err;
+		}
+		fs.rmSync(backupDir, { recursive: true, force: true });
 		return report;
 	}
 
 	fs.mkdirSync(backupFilesRoot, { recursive: true });
-	const manifestFiles = {};
+	assertNotSymlinkOrEscape(packageDir, backupDir);
+	assertNotSymlinkOrEscape(packageDir, backupFilesRoot);
 
-	// Save original bytes first before touching any target file.
+	const manifestFiles = {};
+	const preparedBackups = [];
+
+	// Save and verify original bytes before touching any target file.
 	for (const relPath of evalResult.modifiedFiles) {
-		const originalContent = baseline.get(relPath);
-		const patchedContent = evalResult.workingFiles.get(relPath);
-		const backupAbs = fromPosixRel(backupFilesRoot, relPath);
-		fs.mkdirSync(path.dirname(backupAbs), { recursive: true });
-		if (!fs.existsSync(backupAbs)) {
-			fs.writeFileSync(backupAbs, originalContent, "utf8");
+		const originalBytes = baselineBytes.get(relPath);
+		const originalHash = sha256(originalBytes);
+		const patchedBytes = Buffer.from(evalResult.workingFiles.get(relPath), "utf8");
+		const backupAbs = safeResolveInside(backupFilesRoot, relPath);
+		assertNotSymlinkOrEscape(packageDir, backupAbs);
+
+		let needsBackupWrite = true;
+		if (fs.existsSync(backupAbs)) {
+			if (sha256(fs.readFileSync(backupAbs)) === originalHash) {
+				needsBackupWrite = false;
+			}
+		}
+		if (needsBackupWrite) {
+			writeFileAtomic(backupAbs, originalBytes);
+			preparedBackups.push(relPath);
 		}
 		manifestFiles[relPath] = {
-			originalSha256: sha256(originalContent),
-			patchedSha256: sha256(patchedContent),
+			originalSha256: originalHash,
+			patchedSha256: sha256(patchedBytes),
 		};
 	}
 
-	const writtenFiles = [];
+	const touchedFiles = new Set();
 	try {
-		for (const relPath of evalResult.modifiedFiles) {
-			const targetAbs = fromPosixRel(packageDir, relPath);
-			fs.writeFileSync(targetAbs, evalResult.workingFiles.get(relPath), "utf8");
-			writtenFiles.push(relPath);
+		for (const relPath of leavingPreviousFiles) {
+			const targetAbs = safeResolveInside(packageDir, relPath);
+			const origBytes = baselineBytes.get(relPath);
+			if (origBytes) {
+				touchedFiles.add(relPath);
+				writeFileAtomic(targetAbs, origBytes);
+			}
 		}
 
 		for (const relPath of evalResult.modifiedFiles) {
-			const syntaxErr = checkEsmSyntax(fromPosixRel(packageDir, relPath));
+			const targetAbs = safeResolveInside(packageDir, relPath);
+			const patchedBytes = Buffer.from(evalResult.workingFiles.get(relPath), "utf8");
+			touchedFiles.add(relPath);
+			writeFileAtomic(targetAbs, patchedBytes);
+		}
+
+		for (const relPath of evalResult.modifiedFiles) {
+			const syntaxErr = checkEsmSyntax(safeResolveInside(packageDir, relPath));
 			if (syntaxErr) {
+				report.ok = false;
 				throw new PatchError(
 					`补丁后 JS 语法检查失败 (${relPath}): ${syntaxErr}`,
 					"SYNTAX_CHECK_FAILED",
@@ -406,37 +563,57 @@ export function applyPatch({
 				);
 			}
 		}
+
+		const nextManifest = {
+			schemaVersion: 1,
+			piZhVersion,
+			locale: localePack.locale,
+			targetVersion,
+			appliedAt: new Date().toISOString(),
+			files: manifestFiles,
+		};
+		assertNotSymlinkOrEscape(packageDir, manifestPath);
+		writeFileAtomic(
+			manifestPath,
+			Buffer.from(JSON.stringify(nextManifest, null, 2) + "\n", "utf8"),
+		);
 	} catch (err) {
-		// Roll back all written or previously tracked files to baseline originals immediately.
-		const rollbackPaths = new Set(writtenFiles);
-		if (previousManifest) {
-			for (const relPath of Object.keys(previousManifest.files || {})) {
-				rollbackPaths.add(relPath);
+		let rollbackClean = true;
+		for (const relPath of touchedFiles) {
+			const snap = preRunSnapshots.get(relPath);
+			if (snap) {
+				try {
+					writeFileAtomic(safeResolveInside(packageDir, relPath), snap);
+				} catch {
+					rollbackClean = false;
+				}
 			}
 		}
-		for (const relPath of rollbackPaths) {
-			const orig = baseline.get(relPath);
-			if (typeof orig === "string") {
-				fs.writeFileSync(fromPosixRel(packageDir, relPath), orig, "utf8");
+
+		if (previousManifest && previousManifestRaw) {
+			try {
+				writeFileAtomic(manifestPath, previousManifestRaw);
+				for (const relPath of preparedBackups) {
+					if (!Object.hasOwn(previousManifest.files || {}, relPath)) {
+						fs.rmSync(safeResolveInside(backupFilesRoot, relPath), { force: true });
+					}
+				}
+			} catch {
+				// Keep backupDir intact if manifest restoration fails.
 			}
+		} else if (rollbackClean && !staleManifest) {
+			fs.rmSync(backupDir, { recursive: true, force: true });
 		}
-		fs.rmSync(backupDir, { recursive: true, force: true });
 		throw err;
 	}
 
-	const nextManifest = {
-		schemaVersion: 1,
-		piZhVersion,
-		locale: localePack.locale,
-		targetVersion,
-		appliedAt: new Date().toISOString(),
-		files: manifestFiles,
-	};
-	fs.writeFileSync(
-		path.join(backupDir, MANIFEST_FILE_NAME),
-		JSON.stringify(nextManifest, null, 2) + "\n",
-		"utf8",
-	);
+	// Clean up stale backup files for entries that left the rule set.
+	for (const relPath of leavingPreviousFiles) {
+		const staleBackupFile = safeResolveInside(backupFilesRoot, relPath);
+		if (fs.existsSync(staleBackupFile)) {
+			fs.rmSync(staleBackupFile, { force: true });
+		}
+	}
 
 	return report;
 }
@@ -444,20 +621,32 @@ export function applyPatch({
 /**
  * Restore all patched files byte-for-byte from backup and remove .pi-zh-backup.
  */
-export function restorePatch({ packageDir }) {
+export function restorePatch({ packageDir, force = false }) {
 	const backupDir = path.join(packageDir, BACKUP_DIR_NAME);
-	const manifest = readManifestIfExists(packageDir);
-	if (!manifest) {
+	const manifestInfo = readManifestIfExists(packageDir);
+	if (!manifestInfo) {
 		return { restoredCount: 0, alreadyClean: true, restoredFiles: [] };
+	}
+
+	const manifest = manifestInfo.parsed;
+	const currentVersion = readTargetVersion(packageDir);
+	if (!force && manifest.targetVersion && manifest.targetVersion !== currentVersion) {
+		throw new PatchError(
+			`检测到 Pi 已升级 (${manifest.targetVersion} -> ${currentVersion})，为避免将旧版文件写回新版目录已中止还原；如确需强行还原请加 --force`,
+			"VERSION_MISMATCH",
+		);
 	}
 
 	const backupFilesRoot = path.join(backupDir, "files");
 	const entries = Object.entries(manifest.files || {});
-	const restoredFiles = [];
+	const validatedEntries = [];
 
 	for (const [relPath, hashes] of entries) {
-		const backupAbs = fromPosixRel(backupFilesRoot, relPath);
-		const targetAbs = fromPosixRel(packageDir, relPath);
+		const backupAbs = safeResolveInside(backupFilesRoot, relPath);
+		const targetAbs = safeResolveInside(packageDir, relPath);
+		assertNotSymlinkOrEscape(packageDir, backupAbs);
+		assertNotSymlinkOrEscape(packageDir, targetAbs);
+
 		if (!fs.existsSync(backupAbs)) {
 			throw new PatchError(`备份文件缺失，无法恢复: ${relPath}`, "BACKUP_CORRUPT");
 		}
@@ -465,12 +654,17 @@ export function restorePatch({ packageDir }) {
 		if (sha256(originalBytes) !== hashes.originalSha256) {
 			throw new PatchError(`备份文件 SHA-256 校验失败: ${relPath}`, "BACKUP_CORRUPT");
 		}
-		fs.writeFileSync(targetAbs, originalBytes);
-		const restoredHash = sha256(fs.readFileSync(targetAbs));
-		if (restoredHash !== hashes.originalSha256) {
-			throw new PatchError(`恢复后文件校验失败: ${relPath}`, "RESTORE_VERIFY_FAILED");
+		validatedEntries.push({ relPath, targetAbs, originalBytes, expectedHash: hashes.originalSha256 });
+	}
+
+	const restoredFiles = [];
+	for (const item of validatedEntries) {
+		writeFileAtomic(item.targetAbs, item.originalBytes);
+		const restoredHash = sha256(fs.readFileSync(item.targetAbs));
+		if (restoredHash !== item.expectedHash) {
+			throw new PatchError(`恢复后文件校验失败: ${item.relPath}`, "RESTORE_VERIFY_FAILED");
 		}
-		restoredFiles.push(relPath);
+		restoredFiles.push(item.relPath);
 	}
 
 	fs.rmSync(backupDir, { recursive: true, force: true });
@@ -488,7 +682,8 @@ export function restorePatch({ packageDir }) {
  */
 export function getPatchStatus({ packageDir, localePack }) {
 	const targetVersion = readTargetVersion(packageDir);
-	const manifest = readManifestIfExists(packageDir);
+	const manifestInfo = readManifestIfExists(packageDir);
+	const manifest = manifestInfo?.parsed ?? null;
 
 	if (!manifest) {
 		return {
@@ -521,12 +716,12 @@ export function getPatchStatus({ packageDir, localePack }) {
 	const driftedFiles = [];
 	const entries = Object.entries(manifest.files || {});
 	for (const [relPath, hashes] of entries) {
-		const targetAbs = fromPosixRel(packageDir, relPath);
+		const targetAbs = safeResolveInside(packageDir, relPath);
 		if (!fs.existsSync(targetAbs)) {
 			driftedFiles.push({ relPath, reason: "missing" });
 			continue;
 		}
-		const diskHash = sha256(fs.readFileSync(targetAbs, "utf8"));
+		const diskHash = sha256(fs.readFileSync(targetAbs));
 		if (diskHash !== hashes.patchedSha256) {
 			driftedFiles.push({
 				relPath,
