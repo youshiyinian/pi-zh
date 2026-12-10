@@ -1,0 +1,27 @@
+{
+	"name": "pi-zh",
+	"version": "0.1.0",
+	"description": "Pi coding agent (earendil-works/pi) 中文汉化补丁工具 | In-place Chinese localization patcher for Pi CLI/TUI",
+	"type": "module",
+	"license": "MIT",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"bin": {
+		"pi-zh": "bin/pi-zh.mjs"
+	},
+	"scripts": {
+		"test": "node --test test/*.test.mjs",
+		"verify:upstream": "node test/verify-upstream.mjs",
+		"check:latest": "node bin/pi-zh.mjs check --npm latest --strict"
+	},
+	"keywords": [
+		"pi",
+		"pi-coding-agent",
+		"i18n",
+		"zh-cn",
+		"chinese",
+		"localization",
+		"patcher"
+	]
+}

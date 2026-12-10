@@ -1,0 +1,128 @@
+name: Upstream Compatibility Check
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-latest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check rules against npm latest
+        id: check
+        run: |
+          set +e
+          node bin/pi-zh.mjs check --npm latest --strict --json > check-report.json
+          exit_code=$?
+          set -e
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+          cat check-report.json
+
+      - name: Write step summary
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
+            const lines = [
+              "## Pi 上游版本兼容性巡检",
+              "",
+              `- **上游最新版本**: \`${r.targetVersion}\``,
+              `- **当前规则基线**: \`${r.expectedVersion}\``,
+              `- **版本是否变更**: ${r.versionMismatch ? "是" : "否"}`,
+              `- **规则命中**: ${r.matchedCount}/${r.totalRules}（未命中 ${r.missedCount}，歧义 ${r.ambiguousCount}）`,
+            ];
+            if (r.missed && r.missed.length > 0) {
+              lines.push("", "### 未命中规则", ...r.missed.map(m => `- \`${m.id}\``));
+            }
+            if (r.ambiguous && r.ambiguous.length > 0) {
+              lines.push("", "### 歧义规则", ...r.ambiguous.map(a => `- \`${a.id}\` (实际命中 ${a.actual})`));
+            }
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+      - name: Open or update upstream-drift issue on mismatch or missed rules
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
+            const hasDrift =
+              Boolean(report.versionMismatch) ||
+              !report.ok ||
+              report.missedCount > 0 ||
+              report.ambiguousCount > 0;
+            if (!hasDrift) {
+              core.info("No upstream drift detected.");
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const versionTag = `[upstream ${report.targetVersion}]`;
+            const { data: openIssues } = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "upstream-drift",
+              per_page: 50,
+            });
+
+            const existing = openIssues.find((issue) => issue.title.includes(versionTag));
+            const missedList = (report.missed || []).slice(0, 30).map((m) => `- \`${m.id}\``).join("\n");
+            const ambiguousList = (report.ambiguous || []).slice(0, 30).map((a) => `- \`${a.id}\` (actual=${a.actual})`).join("\n");
+            const body = [
+              `检测到上游 \`@earendil-works/pi-coding-agent\` 版本或规则命中异常：`,
+              ``,
+              `- **上游最新版本**: \`${report.targetVersion}\``,
+              `- **当前规则基线**: \`${report.expectedVersion}\``,
+              `- **规则统计**: 命中 ${report.matchedCount}/${report.totalRules}，未命中 ${report.missedCount}，歧义 ${report.ambiguousCount}`,
+              ``,
+              missedList ? `### 未命中规则\n${missedList}\n` : "",
+              ambiguousList ? `### 歧义规则\n${ambiguousList}\n` : "",
+              `[查看本次巡检运行](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId})`,
+            ].filter(Boolean).join("\n");
+
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body,
+              });
+              core.info(`Updated existing issue #${existing.number}`);
+              return;
+            }
+
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: "upstream-drift",
+                color: "d93f0b",
+                description: "Upstream pi version changed or localization rules missed",
+              });
+            } catch {
+              // Label already exists or cannot be created; issue creation still works.
+            }
+
+            const created = await github.rest.issues.create({
+              owner,
+              repo,
+              title: `${versionTag} 上游版本变更或汉化规则需适配 (${report.matchedCount}/${report.totalRules})`,
+              body,
+              labels: ["upstream-drift"],
+            });
+            core.info(`Created issue #${created.data.number}`);
