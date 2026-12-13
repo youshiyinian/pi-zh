@@ -8,7 +8,7 @@
 - **不二次分发上游代码**：仓库仅维护汉化规则与补丁引擎，不重新分发官方包体或上游内置 Google OAuth Client 凭据。
 - **安全可逆**：应用前自动备份原始文件至 `.pi-zh-backup/` 并记录 SHA-256；每条规则严格校验命中次数（未命中或出现歧义直接跳过）；写入后自动对每个修改文件执行 `node --check` 语法校验，失败即刻回滚；支持幂等重打与字节级无损还原。
 
-> 当前规则基线：**`v1.9.0`**（`148` 条上下文精准锚点规则，持续随上游巡检更新）。
+> 当前规则基线为 **`v1.10.0`**，共 `193` 条精确匹配规则。
 
 ---
 
@@ -67,17 +67,19 @@ git pull
 node bin/pi-zh.mjs apply
 ```
 
-补丁引擎会自动检测版本号变更、刷新备份基线并重新应用汉化；如遇新版本个别词条未命中，默认模式会安全跳过未命中条目而不影响运行（若需严格校验可加 `--strict`）。若升级后想强行用旧备份还原，需显式传入 `pi-zh restore --force`。
+升级后，补丁引擎会在新版本的补丁通过语法检查后替换旧备份。默认模式跳过未命中或有歧义的规则。使用 `--strict` 时，只要有一条规则未通过，补丁就不会写入。
+
+同版本下，`apply` 和 `restore` 遇到手动修改过的目标文件会在写入前中止。请先另存自己的改动，确认可以覆盖后再使用 `--force`。跨版本执行 `restore --force` 会将旧版本文件写回新版目录，可能导致 Pi 无法启动。
 
 ---
 
-## 汉化覆盖范围（v0.1.0，148 条规则）
+## 汉化覆盖范围（v0.1.0，193 条规则）
 
-为保证绝对安全与行为一致性，**仅汉化人类可读的 CLI/TUI 界面文案**，严格保留所有内部协议字段、系统提示词、工具 Schema、命令行参数标志（`--model` 等）及斜杠命令名称（`/settings` 等）：
+**仅汉化人类可读的 CLI/TUI 界面文案**，保留内部协议字段、系统提示词、工具 Schema、环境变量名、命令行参数标志（`--model` 等）及斜杠命令名称（`/settings` 等）。
 
 | 模块 | 文件 | 覆盖内容 |
 | :--- | :--- | :--- |
-| CLI 帮助 | `locales/zh-CN/cli-help.mjs` | `pi --help` 的用法、命令列表、参数选项、示例、环境变量及内置工具说明 |
+| CLI 帮助 | `locales/zh-CN/cli-help.mjs` | `pi --help` 的用法、命令列表、参数选项、示例、45 条供应商环境变量说明、Pi 环境变量及内置工具说明 |
 | 斜杠命令 | `locales/zh-CN/slash-commands.mjs` | `/settings`、`/model`、`/tree`、`/thinking`、`/compact` 等全部 24 个内置命令描述 |
 | 设置与主题 | `locales/zh-CN/settings.mjs` | 设置面板全部开关/项说明、思考级别说明、项目信任策略标签、主题子菜单 |
 | 交互主界面 | `locales/zh-CN/interactive.mjs` | 启动提示与快捷键说明、`/hotkeys`、`/session` 统计面板、状态/压缩/重试提示、页脚与更新通知 |
@@ -105,8 +107,10 @@ pi-zh/
 │       ├── interactive.mjs
 │       └── dialogs.mjs
 ├── test/
+│   ├── cli.test.mjs           # 命令行参数与 JSON 输出测试
 │   ├── locate.test.mjs        # 安装定位单元测试
 │   ├── patcher.test.mjs       # 补丁引擎单元测试
+│   ├── upstream.test.mjs      # npm 压缩包解包测试
 │   └── verify-upstream.mjs    # 面向真实 npm 包的端到端验收脚本
 └── .github/workflows/
     ├── ci.yml                 # PR / Push 自动跑单测与上游包实测
@@ -121,7 +125,7 @@ pi-zh/
 # 运行单元测试
 npm test
 
-# 拉取官方 @earendil-works/pi-coding-agent@1.9.0 实包执行端到端验收
+# 默认拉取语言包 targetVersion 指定的官方包，可用 PI_ZH_TEST_VERSION 指定其他版本
 # （校验 100% 命中、node --check、幂等重打、pi --help 中文输出与字节级还原）
 npm run verify:upstream
 ```

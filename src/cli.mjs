@@ -48,7 +48,7 @@ function printHelp() {
 
 选项:
   --target <dir>    手动指定 pi 安装目录（包目录、包含 node_modules 的目录或 .pi/agent 目录）
-  --npm [version]   仅用于 check：下载并检测指定 npm 版本（默认 latest，如 1.9.0）
+  --npm [version]   仅用于 check：下载并检测指定 npm 版本（默认 latest，如 ${localeZhCn.targetVersion}）
   --strict          用于 apply / check：如有任何规则未命中或歧义则失败退出
   --dry-run         仅用于 apply：演练并输出将修改的文件与命中统计，不写入磁盘
   --force           用于 apply / restore：覆盖外部修改，或在跨版本后强制还原旧备份

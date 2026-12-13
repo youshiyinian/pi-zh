@@ -261,6 +261,70 @@ test("restorePatch refuses cross-version overwrite unless force is set and prese
 	}
 });
 
+test("restore checks all targets for external edits before writing and supports explicit force", () => {
+	const first = "dist/bundle/chunks/a.js";
+	const second = "dist/bundle/chunks/b.js";
+	const original = 'export const msg = "Hello";\n';
+	const root = createTestBundle({ [first]: original, [second]: original });
+	const localePack = {
+		locale: "zh-CN",
+		targetVersion: "1.9.0",
+		rules: [{ id: "hello", type: "exact", from: '"Hello"', to: '"你好"', expectedCount: 2 }],
+	};
+	try {
+		applyPatch({ packageDir: root, localePack, strict: true });
+		const edited = 'export const msg = "Edited";\n';
+		fs.writeFileSync(path.join(root, second), edited);
+		assert.throws(
+			() => restorePatch({ packageDir: root }),
+			(err) => err.code === "TAMPERED_TARGET",
+		);
+		assert.match(fs.readFileSync(path.join(root, first), "utf8"), /你好/);
+		assert.equal(fs.readFileSync(path.join(root, second), "utf8"), edited);
+		assert.equal(restorePatch({ packageDir: root, force: true }).restoredCount, 2);
+		assert.equal(fs.readFileSync(path.join(root, second), "utf8"), original);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("failed upgrade preserves the old backup until a new patch succeeds", () => {
+	const file = "dist/bundle/chunks/a.js";
+	const original = 'export const msg = "Hello";\n';
+	const upgraded = 'export const msg = "Welcome";\n';
+	const root = createTestBundle({ [file]: original });
+	const backup = path.join(root, ".pi-zh-backup");
+	const localePack = {
+		locale: "zh-CN",
+		targetVersion: "1.9.0",
+		rules: [{ id: "hello", type: "exact", from: '"Hello"', to: '"你好"' }],
+	};
+	try {
+		applyPatch({ packageDir: root, localePack, strict: true });
+		const manifest = fs.readFileSync(path.join(backup, "manifest.json"));
+		fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "1.10.0", type: "module" }));
+		fs.writeFileSync(path.join(root, file), upgraded);
+		localePack.rules[0].from = '"Welcome"';
+		localePack.rules[0].to = '"Broken';
+		assert.throws(
+			() => applyPatch({ packageDir: root, localePack, strict: true }),
+			(err) => err.code === "SYNTAX_CHECK_FAILED",
+		);
+		assert.equal(fs.readFileSync(path.join(root, file), "utf8"), upgraded);
+		assert.deepEqual(fs.readFileSync(path.join(backup, "manifest.json")), manifest);
+		assert.equal(fs.readFileSync(path.join(backup, "files", file), "utf8"), original);
+
+		localePack.rules[0].to = '"欢迎"';
+		applyPatch({ packageDir: root, localePack, strict: true });
+		assert.equal(getPatchStatus({ packageDir: root, localePack }).state, "patched");
+		restorePatch({ packageDir: root });
+		assert.equal(fs.readFileSync(path.join(root, file), "utf8"), upgraded);
+		assert.deepEqual(fs.readdirSync(root).filter((name) => name.startsWith(".pi-zh")), []);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("restorePatch and applyPatch reject manifest path traversal", () => {
 	const original = 'export const msg = "Hello";\n';
 	const root = createTestBundle({ "dist/bundle/chunks/chunk-A.js": original }, "1.9.0");

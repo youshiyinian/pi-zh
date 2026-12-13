@@ -7,7 +7,7 @@ import { slashCommandRules } from "./slash-commands.mjs";
 export const zhCnLocalePack = {
 	locale: "zh-CN",
 	targetPackage: "@earendil-works/pi-coding-agent",
-	targetVersion: "1.9.0",
+	targetVersion: "1.10.0",
 	rules: [
 		...cliHelpRules,
 		...slashCommandRules,

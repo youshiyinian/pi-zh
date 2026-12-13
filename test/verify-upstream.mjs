@@ -14,7 +14,7 @@ import {
 } from "../src/patcher.mjs";
 import { downloadNpmPackage } from "../src/upstream.mjs";
 
-const targetVersion = process.env.PI_ZH_TEST_VERSION || "1.9.0";
+const targetVersion = process.env.PI_ZH_TEST_VERSION || localeZhCn.targetVersion;
 console.log(`Downloading @earendil-works/pi-coding-agent@${targetVersion} for E2E verification...`);
 
 const pkg = await downloadNpmPackage(targetVersion);
@@ -95,6 +95,15 @@ try {
 	assert.equal(helpRes.status, 0, `pi --help failed: ${helpRes.stderr}`);
 	for (const expected of ["用法:", "命令:", "选项:", "--model", "--thinking", "内置工具名称:"]) {
 		assert.ok(helpRes.stdout.includes(expected), `pi --help output missing "${expected}"`);
+	}
+	assert.match(helpRes.stdout, /^\s*OPENAI_API_KEY\s+- OpenAI GPT API 密钥/m);
+	assert.match(helpRes.stdout, /^\s*AWS_REGION\s+- Amazon Bedrock 使用的 AWS 区域/m);
+	const envSection = helpRes.stdout.split("环境变量:")[1]?.split("内置工具名称:")[0];
+	assert.ok(envSection, "pi --help should include environment variables");
+	for (const row of envSection.split(/\r?\n/)) {
+		if (/^\s*[A-Z][A-Z0-9_]+\s+- /.test(row)) {
+			assert.match(row, /\p{Script=Han}/u, `Untranslated environment variable: ${row}`);
+		}
 	}
 	console.log("[4/5] patched `pi --help` smoke test passed with Chinese output.");
 
