@@ -4,6 +4,11 @@
 	"description": "Pi coding agent (earendil-works/pi) 中文汉化补丁工具 | In-place Chinese localization patcher for Pi CLI/TUI",
 	"type": "module",
 	"license": "MIT",
+	"files": [
+		"bin/",
+		"src/",
+		"locales/"
+	],
 	"engines": {
 		"node": ">=22.19.0"
 	},

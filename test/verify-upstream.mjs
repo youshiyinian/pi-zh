@@ -21,6 +21,10 @@ const pkg = await downloadNpmPackage(targetVersion);
 const isolatedAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-zh-smoke-agent-"));
 
 try {
+	const metadata = JSON.parse(fs.readFileSync(path.join(pkg.packageDir, "package.json"), "utf8"));
+	assert.equal(metadata.name, localeZhCn.targetPackage);
+	assert.equal(metadata.version, pkg.version);
+	if (!process.env.PI_ZH_TEST_VERSION) assert.equal(pkg.version, localeZhCn.targetVersion);
 	const allBundleFiles = collectBundleFiles(pkg.packageDir);
 	const originalHashes = new Map(
 		allBundleFiles.map((relPath) => [
@@ -35,6 +39,16 @@ try {
 		localePack: localeZhCn,
 		strict: true,
 	});
+	const details = [
+		`规则命中 ${checkReport.matchedCount}/${checkReport.totalRules}`,
+		...checkReport.missed.map(({ id }) => `- 未命中 \`${id}\``),
+		...checkReport.ambiguous.map(({ id, actual }) => `- 歧义 \`${id}\`（命中 ${actual} 次）`),
+	].join("\n");
+	console.log(details);
+	if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${details}\n`);
+	if (process.env.GITHUB_OUTPUT) {
+		fs.appendFileSync(process.env.GITHUB_OUTPUT, `report=${encodeURIComponent(details.slice(0, 4000))}\n`);
+	}
 	assert.equal(checkReport.ok, true, "strict check should pass");
 	assert.equal(checkReport.missedCount, 0, "expected 0 missed rules");
 	assert.equal(checkReport.ambiguousCount, 0, "expected 0 ambiguous rules");

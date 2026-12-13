@@ -21,6 +21,16 @@
 
 ## 快速使用
 
+从 [GitHub Releases](https://github.com/youshiyinian/pi-zh/releases) 下载与本机 Pi 版本对应的 `.tgz` 和 `SHA256SUMS`。核对 SHA-256 后安装补丁工具。以下命令以 Pi 1.10.0 为例。
+
+```bash
+npm install -g ./pi-zh-pi-1.10.0.tgz
+pi-zh apply --strict
+pi-zh status
+```
+
+通过压缩包安装的用户升级 Pi 后，下载对应版本的补丁包，重新安装并执行 `pi-zh apply --strict`。也可以直接使用源码。
+
 克隆本仓库（无需 `npm install`）：
 
 ```bash
@@ -58,7 +68,7 @@ pi-zh apply
 node bin/pi-zh.mjs apply --target /path/to/pi
 ```
 
-### 上游升级后的使用方式
+### 从源码运行时升级 Pi
 
 当通过 `pi update` 或 `npm install -g @earendil-works/pi-coding-agent` 升级了官方 `pi` 后，只需重新执行一次：
 
@@ -87,6 +97,21 @@ node bin/pi-zh.mjs apply
 
 ---
 
+## 自动巡检与发布
+
+[Upstream Compatibility Check](https://github.com/youshiyinian/pi-zh/actions/workflows/upstream-check.yml) 每天北京时间 10:00 定时运行，也可以在 GitHub Actions 中选择 `main` 手动运行。
+
+1. 从官方 npm 获取 `latest`，锁定本次检查的稳定版本，拒绝降级。先在临时检出目录更新版本基线。
+2. 运行单元测试和该版本官方包的端到端测试。检查规则命中、补丁语法、重复应用、中文帮助及字节级还原。规则全部命中也不能保证新增界面文案已全部翻译。
+3. 验证成功且 `main` 未变化时，从干净的检出目录打包并检查入口。新版本会自动提交语言包和 README 中的基线变更。
+4. 按 `pi-v<官方版本>` 创建 GitHub Release，附带补丁工具 `.tgz` 和 `SHA256SUMS`。首轮会补发尚未发布的基线版本，已有正式版本会跳过。Pi 版本与补丁工具自身版本分别管理。
+
+检查或测试失败会阻止提交与发布，并创建或更新 `upstream-drift` Issue。修复规则后可手动重新运行。若提交已推送但发布中断，重跑会尝试续传同一提交的自动发布草稿。发布任务需要仓库允许 GitHub Actions 写入 `main` 和 Release。
+
+自动发布仅分发汉化工具，不会修改本机 Pi，也不会将包发布到 npm。
+
+---
+
 ## 仓库结构
 
 ```text
@@ -106,15 +131,18 @@ pi-zh/
 │       ├── settings.mjs
 │       ├── interactive.mjs
 │       └── dialogs.mjs
+├── scripts/
+│   └── prepare-release.mjs    # 确定目标版本并更新语言包、README
 ├── test/
 │   ├── cli.test.mjs           # 命令行参数与 JSON 输出测试
 │   ├── locate.test.mjs        # 安装定位单元测试
 │   ├── patcher.test.mjs       # 补丁引擎单元测试
+│   ├── release.test.mjs       # 版本适配与回退保护测试
 │   ├── upstream.test.mjs      # npm 压缩包解包测试
 │   └── verify-upstream.mjs    # 面向真实 npm 包的端到端验收脚本
 └── .github/workflows/
     ├── ci.yml                 # PR / Push 自动跑单测与上游包实测
-    └── upstream-check.yml     # 每日自动巡检 npm latest 兼容性
+    └── upstream-check.yml     # 每日巡检、适配与发布汉化补丁
 ```
 
 ---

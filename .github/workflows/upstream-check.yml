@@ -7,148 +7,145 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: upstream-check
   cancel-in-progress: false
 
 jobs:
-  check-latest:
+  verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      report: ${{ steps.verify.outputs.report }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Resolve npm latest once and prepare candidate
+        id: prepare
+        run: node scripts/prepare-release.mjs latest
+      - run: npm test
+      - name: Verify rules, patch, help output and restoration on the pinned Pi package
+        id: verify
+        run: npm run verify:upstream
 
-      - name: Check rules against npm latest
-        id: check
-        run: |
-          set +e
-          node bin/pi-zh.mjs check --npm latest --strict --json > check-report.json
-          exit_code=$?
-          set -e
-          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
-          cat check-report.json
-
-      - name: Write step summary
-        if: always()
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            let r;
-            try {
-              r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
-            } catch (err) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "## Pi 上游版本兼容性巡检\n\n- 巡检输出解析失败: " + err.message + "\n");
-              process.exit(0);
-            }
-            if (r.code === "CLI_ERROR") {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "## Pi 上游版本兼容性巡检\n\n- 巡检执行失败: `" + (r.error || "unknown") + "`\n");
-              process.exit(0);
-            }
-            const lines = [
-              "## Pi 上游版本兼容性巡检",
-              "",
-              `- **上游最新版本**: \`${r.targetVersion}\``,
-              `- **当前规则基线**: \`${r.expectedVersion}\``,
-              `- **版本是否变更**: ${r.versionMismatch ? "是" : "否"}`,
-              `- **规则命中**: ${r.matchedCount}/${r.totalRules}（未命中 ${r.missedCount}，歧义 ${r.ambiguousCount}）`,
-            ];
-            if (r.missed && r.missed.length > 0) {
-              lines.push("", "### 未命中规则", ...r.missed.map(m => `- \`${m.id}\``));
-            }
-            if (r.ambiguous && r.ambiguous.length > 0) {
-              lines.push("", "### 歧义规则", ...r.ambiguous.map(a => `- \`${a.id}\` (实际命中 ${a.actual})`));
-            }
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
-          '
-
-      - name: Fail if check errored before reporting drift
-        if: always()
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const r = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
-            if (r.code === "CLI_ERROR") {
-              console.error("Upstream check failed:", r.error);
-              process.exit(1);
-            }
-          '
-
-      - name: Open or update upstream-drift issue on mismatch or missed rules
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      PI_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Recreate the tested baseline in a clean checkout
+        run: node scripts/prepare-release.mjs "$PI_VERSION"
+      - name: Check main and existing releases
+        id: plan
         uses: actions/github-script@v7
         with:
           script: |
-            const fs = require("node:fs");
-            const report = JSON.parse(fs.readFileSync("check-report.json", "utf8"));
-            const hasDrift =
-              Boolean(report.versionMismatch) ||
-              !report.ok ||
-              report.missedCount > 0 ||
-              report.ambiguousCount > 0;
-            if (!hasDrift) {
-              core.info("No upstream drift detected.");
-              return;
-            }
-
             const { owner, repo } = context.repo;
-            const versionTag = `[upstream ${report.targetVersion}]`;
-            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
-              owner,
-              repo,
-              state: "open",
-              labels: "upstream-drift",
-              per_page: 100,
-            });
-
-            const existing = openIssues.find((issue) => issue.title.includes(versionTag));
-            const missedList = (report.missed || []).slice(0, 30).map((m) => `- \`${m.id}\``).join("\n");
-            const ambiguousList = (report.ambiguous || []).slice(0, 30).map((a) => `- \`${a.id}\` (actual=${a.actual})`).join("\n");
-            const body = [
-              `检测到上游 \`@earendil-works/pi-coding-agent\` 版本或规则命中异常：`,
-              ``,
-              `- **上游最新版本**: \`${report.targetVersion}\``,
-              `- **当前规则基线**: \`${report.expectedVersion}\``,
-              `- **规则统计**: 命中 ${report.matchedCount}/${report.totalRules}，未命中 ${report.missedCount}，歧义 ${report.ambiguousCount}`,
-              ``,
-              missedList ? `### 未命中规则\n${missedList}\n` : "",
-              ambiguousList ? `### 歧义规则\n${ambiguousList}\n` : "",
-              `[查看本次巡检运行](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId})`,
-            ].filter(Boolean).join("\n");
-
-            if (existing) {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number: existing.number,
-                body,
-              });
-              core.info(`Updated existing issue #${existing.number}`);
+            const tag = `pi-v${process.env.PI_VERSION}`;
+            const branch = await github.rest.repos.getBranch({ owner, repo, branch: "main" });
+            if (branch.data.commit.sha !== context.sha) {
+              core.notice("main 已更新，跳过过期的巡检。");
               return;
             }
-
-            try {
-              await github.rest.issues.createLabel({
-                owner,
-                repo,
-                name: "upstream-drift",
-                color: "d93f0b",
-                description: "Upstream pi version changed or localization rules missed",
-              });
-            } catch {
-              // Label already exists or cannot be created; issue creation still works.
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            const existing = releases.find(r => r.tag_name === tag);
+            if (existing && !existing.draft) {
+              await core.summary.addRaw(`已发布 ${tag}，跳过重复发布。`).write();
+              return;
             }
+            if (existing && (existing.author.login !== "github-actions[bot]" || existing.target_commitish !== context.sha)) {
+              throw new Error(`已有其他提交或作者的草稿 ${tag}，请检查后再发布`);
+            }
+            core.setOutput("action", existing ? "resume" : "create");
+      - name: Pack and smoke-test the standalone patcher
+        if: steps.plan.outputs.action
+        run: |
+          set -euo pipefail
+          archive="pi-zh-pi-${PI_VERSION}.tgz"
+          mv "$(npm pack --ignore-scripts --silent)" "$archive"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/package/bin/pi-zh.mjs" --version
+          sha256sum "$archive" > SHA256SUMS
+      - name: Commit the tested baseline and publish the release
+        if: steps.plan.outputs.action
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ steps.plan.outputs.action }}
+        run: |
+          set -euo pipefail
+          tag="pi-v${PI_VERSION}"
+          archive="pi-zh-pi-${PI_VERSION}.tgz"
+          if ! git diff --quiet -- README.md locales/zh-CN/index.mjs; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore: adapt zh-CN to Pi ${PI_VERSION}" -- README.md locales/zh-CN/index.mjs
+          fi
+          sha="$(git rev-parse HEAD)"
+          remote_tag="$(git ls-remote origin "refs/tags/$tag" | cut -f1)"
+          if [[ -n "$remote_tag" && "$remote_tag" != "$sha" ]]; then
+            echo "::error::Tag $tag already points to another commit"
+            exit 1
+          fi
+          git push origin HEAD:refs/heads/main
+          if [[ "$ACTION" == create ]]; then
+            gh release create "$tag" --draft --target "$sha" --title "Pi ${PI_VERSION} 简体中文补丁" \
+              --notes "适用于官方 Pi ${PI_VERSION}。已通过规则匹配、汉化、重复应用、中文帮助与还原测试。仅含汉化工具。下载 ${archive} 后运行 \`npm install -g ./${archive}\`，再运行 \`pi-zh apply --strict\`。"
+          fi
+          gh release upload "$tag" "$archive" SHA256SUMS --clobber
+          gh release edit "$tag" --draft=false --latest
+          echo "[已发布 $tag]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
 
-            const created = await github.rest.issues.create({
-              owner,
-              repo,
-              title: `${versionTag} 上游版本变更或汉化规则需适配 (${report.matchedCount}/${report.totalRules})`,
-              body,
-              labels: ["upstream-drift"],
+  report:
+    needs: [verify, publish]
+    if: failure() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update a diagnostic issue
+        uses: actions/github-script@v7
+        env:
+          PI_VERSION: ${{ needs.verify.outputs.version }}
+          REPORT: ${{ needs.verify.outputs.report }}
+          VERIFY: ${{ needs.verify.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const marker = `[upstream ${process.env.PI_VERSION || "latest"}]`;
+            const stage = process.env.VERIFY === "success" ? "打包或发布" : "版本检查或兼容性验证";
+            const title = `${marker} ${stage}失败`;
+            const body = [
+              `Pi 自动${stage}失败，请查看工作流日志。`,
+              decodeURIComponent(process.env.REPORT),
+              `[查看本次运行](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId})`,
+            ].filter(Boolean).join("\n\n");
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: "open", labels: "upstream-drift", per_page: 100,
             });
-            core.info(`Created issue #${created.data.number}`);
+            const issue = issues.find(i => !i.pull_request && i.user.login === "github-actions[bot]" && i.title.startsWith(marker));
+            if (issue) {
+              await github.rest.issues.update({ owner, repo, issue_number: issue.number, title, body });
+            } else {
+              try {
+                await github.rest.issues.createLabel({ owner, repo, name: "upstream-drift", color: "d93f0b" });
+              } catch (error) {
+                if (error.status !== 422) throw error;
+              }
+              await github.rest.issues.create({ owner, repo, title, body, labels: ["upstream-drift"] });
+            }
