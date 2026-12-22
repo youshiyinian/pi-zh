@@ -5,12 +5,21 @@
  */
 export const settingsRules = [
 	{
+		id: "settings/show-link-urls",
+		group: "settings",
+		upstreamFile: "packages/coding-agent/src/modes/interactive/components/settings-selector.ts",
+		type: "exact",
+		from: 'id:"show-link-urls",label:"Show link URLs",description:"Print link targets after link text, also when the terminal makes links clickable"',
+		to: 'id:"show-link-urls",label:"显示链接网址",description:"在链接文字后显示目标网址，即使终端支持点击链接也会显示"',
+		expectedCount: 1,
+	},
+	{
 		id: "settings/thinking-descriptions",
 		group: "settings",
 		upstreamFile: "packages/coding-agent/src/modes/interactive/components/settings-selector.ts",
 		type: "exact",
-		from: 'THINKING_DESCRIPTIONS={off:"No reasoning",minimal:"Very brief reasoning (~1k tokens)",low:"Light reasoning (~2k tokens)",medium:"Moderate reasoning (~8k tokens)",high:"Deep reasoning (~16k tokens)",xhigh:"Extra-high reasoning (~32k tokens)",max:"Maximum reasoning"}',
-		to: 'THINKING_DESCRIPTIONS={off:"关闭思考",minimal:"极简思考（约 1k tokens）",low:"轻量思考（约 2k tokens）",medium:"适度思考（约 8k tokens）",high:"深度思考（约 16k tokens）",xhigh:"超深度思考（约 32k tokens）",max:"最大思考深度"}',
+		from: 'THINKING_DESCRIPTIONS={off:"No reasoning",minimal:"Very brief reasoning",low:"Light reasoning",medium:"Moderate reasoning",high:"Deep reasoning",xhigh:"Extra-high reasoning",max:"Maximum reasoning"}',
+		to: 'THINKING_DESCRIPTIONS={off:"关闭思考",minimal:"极简思考",low:"轻量思考",medium:"适度思考",high:"深度思考",xhigh:"超深度思考",max:"最大思考深度"}',
 		expectedCount: 1,
 	},
 	{
@@ -18,8 +27,8 @@ export const settingsRules = [
 		group: "settings",
 		upstreamFile: "packages/coding-agent/src/modes/interactive/components/thinking-selector.ts",
 		type: "exact",
-		from: 'LEVEL_DESCRIPTIONS={off:"No reasoning",minimal:"Very brief reasoning (~1k tokens)",low:"Light reasoning (~2k tokens)",medium:"Moderate reasoning (~8k tokens)",high:"Deep reasoning (~16k tokens)",xhigh:"Extra-high reasoning (~32k tokens)",max:"Maximum reasoning"}',
-		to: 'LEVEL_DESCRIPTIONS={off:"关闭思考",minimal:"极简思考（约 1k tokens）",low:"轻量思考（约 2k tokens）",medium:"适度思考（约 8k tokens）",high:"深度思考（约 16k tokens）",xhigh:"超深度思考（约 32k tokens）",max:"最大思考深度"}',
+		from: 'LEVEL_DESCRIPTIONS={off:"No reasoning",minimal:"Very brief reasoning",low:"Light reasoning",medium:"Moderate reasoning",high:"Deep reasoning",xhigh:"Extra-high reasoning",max:"Maximum reasoning"}',
+		to: 'LEVEL_DESCRIPTIONS={off:"关闭思考",minimal:"极简思考",low:"轻量思考",medium:"适度思考",high:"深度思考",xhigh:"超深度思考",max:"最大思考深度"}',
 		expectedCount: 1,
 	},
 	{

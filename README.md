@@ -8,7 +8,7 @@
 - **不二次分发上游代码**：仓库仅维护汉化规则与补丁引擎，不重新分发官方包体或上游内置 Google OAuth Client 凭据。
 - **安全可逆**：应用前自动备份原始文件至 `.pi-zh-backup/` 并记录 SHA-256；每条规则严格校验命中次数（未命中或出现歧义直接跳过）；写入后自动对每个修改文件执行 `node --check` 语法校验，失败即刻回滚；支持幂等重打与字节级无损还原。
 
-> 当前规则基线为 **`v1.10.0`**，共 `193` 条精确匹配规则。
+> 当前规则基线为 **`v1.11.0`**，共 `194` 条精确匹配规则。
 
 ---
 
@@ -21,10 +21,10 @@
 
 ## 快速使用
 
-从 [GitHub Releases](https://github.com/youshiyinian/pi-zh/releases) 下载与本机 Pi 版本对应的 `.tgz` 和 `SHA256SUMS`。核对 SHA-256 后安装补丁工具。以下命令以 Pi 1.10.0 为例。
+从 [GitHub Releases](https://github.com/youshiyinian/pi-zh/releases) 下载与本机 Pi 版本对应的 `.tgz` 和 `SHA256SUMS`。核对 SHA-256 后安装补丁工具。以下命令以 Pi 1.11.0 为例。
 
 ```bash
-npm install -g ./pi-zh-pi-1.10.0.tgz
+npm install -g ./pi-zh-pi-1.11.0.tgz
 pi-zh apply --strict
 pi-zh status
 ```
@@ -83,7 +83,7 @@ node bin/pi-zh.mjs apply
 
 ---
 
-## 汉化覆盖范围（v0.1.0，193 条规则）
+## 汉化覆盖范围（v0.1.0，194 条规则）
 
 **仅汉化人类可读的 CLI/TUI 界面文案**，保留内部协议字段、系统提示词、工具 Schema、环境变量名、命令行参数标志（`--model` 等）及斜杠命令名称（`/settings` 等）。
 
